@@ -1,0 +1,83 @@
+project:
+  type: book
+  output-dir: _book
+  pre-render: Rscript purl_chapters.R   # writes each chapter's R code to code/
+  resources:
+    - code/
+    - data/
+    - images/ch24/happiness_map.html   # embedded as an iframe in chapter 24
+
+execute:
+  freeze: auto        # chunks re-run only when a chapter changes (no repeated API calls)
+  warning: false
+  message: false
+
+book:
+  title: "Knowledge Synthesis in Health Research"
+  subtitle: "Systematic reviews and meta-analysis with R and Bayesian reasoning"
+  author: "James M. Brophy MD PhD"
+  date: last-modified
+  date-format: "MMMM D, YYYY"
+  search: true
+  chapters:
+    - index.qmd
+    - part: "Foundations"
+      chapters:
+        - 01-introduction.qmd
+        - 02-finding-evidence.qmd
+        - 03-question-to-data.qmd
+        - 04-visualising-evidence.qmd
+    - part: "Appraisal"
+      chapters:
+        - 05-bias-grading.qmd
+        - 06-certainty-reporting.qmd
+        - 07-appraising-reviews.qmd
+    - part: "Meta-analysis"
+      chapters:
+        - 08-effect-measures.qmd
+        - 09-meta-analysis-models.qmd
+        - 10-heterogeneity-robustness.qmd
+        - 11-p-values.qmd
+        - 12-bias-bridge-bayes.qmd
+        - 13-bayesian-meta-analysis.qmd
+    - part: "Threats and extensions"
+      chapters:
+        - 14-missing-data.qmd
+        - 15-publication-bias.qmd
+        - 16-ipd-meta-analysis.qmd
+        - 17-network-meta-analysis.qmd
+        - 18-nma-in-practice.qmd
+        - 19-observational-studies.qmd
+        - 20-diagnostic-accuracy.qmd
+    - part: "From evidence to decisions"
+      chapters:
+        - 21-cochrane-single-trial.qmd
+        - 22-hta.qmd
+        - 23-correcting-literature.qmd
+        - 24-agentic-meta-analysis.qmd
+    - references.qmd
+
+bibliography: references.bib
+csl: vancouver.csl
+link-citations: true
+
+format:
+  html:
+    theme:
+      light: [cosmo, ebook.scss]
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-copy: true
+    code-overflow: wrap
+    code-fold: show       # code visible by default; each block can be collapsed
+    code-summary: "Code"
+    code-tools:           # "</> Code" menu at the top of each chapter
+      source: false
+      toggle: true        # "Hide All Code" / "Show All Code"
+    fig-align: center
+    fig-cap-location: bottom
+    callout-icon: true
+    df-print: kable
+
+editor: source

@@ -1,0 +1,320 @@
+# Cochrane Reviews, Living Reviews and the Single Trial {#sec-single}
+
+```{r}
+#| label: setup-ch21
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(purrr)
+})
+clr_prior <- "#3182bd"; clr_lik <- "#e6550d"; clr_post <- "#31a354"; clr_sig <- "#756bb1"
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- describe what distinguishes a Cochrane review, and explain why the label guarantees a process rather than a correct conclusion;
+- explain why repeatedly updated (living) reviews need methods for repeated looks, and why Bayesian updating is a natural one;
+- calculate the power, Type S and Type M errors of a completed trial, and explain the "winner's curse";
+- combine a single trial with a prior as a two-study meta-analysis, on the relative and absolute scales, and report how the conclusion depends on the prior;
+- use an empirical Bayes prior estimated from Cochrane trials to calibrate a surprising result.
+
+**R packages:** `dplyr`, `tidyr`, `purrr`, `ggplot2`, `metafor`, `knitr`; `brms` for code shown but not run here (its posterior draws are read from a file).
+:::
+
+This chapter covers three evidence situations. In the first, many trials have been synthesised, often by Cochrane. In the second, trials keep arriving and the review must keep up. In the third, there is only **one** trial, and its result is surprising. The common thread is that every conclusion combines new data with what was already known, explicitly or not; the last part of the chapter shows how to do it explicitly.
+
+## Cochrane reviews {#sec-single-cochrane}
+
+Cochrane, founded in 1993 and named after Archie Cochrane, publishes systematic reviews in the *Cochrane Database of Systematic Reviews* and maintains CENTRAL, the largest register of controlled trials (@sec-search). A Cochrane review starts from a peer-reviewed, published protocol; searches extensively, including trial registries and unpublished sources; screens and extracts in duplicate; assesses risk of bias with RoB 2 or ROBINS-I and certainty with GRADE; accepts no commercial funding for individual reviews; and is meant to be updated. For 30 years reviews were produced by topic-based Cochrane Review Groups. UK government (NIHR) funding of those groups ended in March 2023, and Cochrane moved to a central editorial service.
+
+Does the label help? Jørgensen and colleagues matched 24 Cochrane reviews with other meta-analyses of the same two drugs [@jorgensen2006cochrane]. The Cochrane reviews had higher methodological quality (median score 7 vs 3 on a 7-point scale). All seven industry-supported reviews that stated conclusions recommended the experimental drug without reservation, and none of the matched Cochrane reviews did; yet the pooled effect estimates were similar on average. The difference lay in how the same numbers were turned into conclusions.
+
+The label is not a guarantee. Reviews go out of date: in a survival analysis of 100 reviews, the median time until new evidence changed, or should have changed, the conclusions was 5.5 years, and 7% were already out of date when published [@shojania2007outofdate]. And the appraisal tools of earlier chapters still apply, whoever wrote the review: AMSTAR 2 for the review (@sec-appraise-obs), and the search date and GRADE certainty for each outcome [@shea2017amstar2]. Three well-known cases show different ways a careful review can still mislead.
+
+- **Oseltamivir (Tamiflu): incomplete data.** Early reviews relied on manufacturers' summaries of mostly unpublished trials. Once full clinical study reports were obtained, the 2014 review found no clear reduction in hospital admission or complications [@jefferson2014] (@sec-pubbias). A sound method applied to incomplete data still misleads.
+- **Masks: misread conclusions.** The 2023 review of physical interventions against respiratory viruses [@jefferson2023masks] was widely reported as showing that "masks don't work". Cochrane's Editor-in-Chief issued a statement calling that interpretation inaccurate: the review had found the effect of *promoting* mask wearing inconclusive. "No clear evidence of an effect" is not "evidence of no effect".
+- **Mammography: disputed judgements.** The Cochrane review of screening judged several large trials inadequately randomised and concluded that benefits were smaller, and over-diagnosis larger, than generally believed [@gotzsche2013mammography]. Screening experts disputed those risk-of-bias judgements. Inclusion and risk-of-bias decisions are judgements, and they can drive the conclusion.
+
+## Living systematic reviews {#sec-single-living}
+
+A **living systematic review** is continually updated: searches run regularly and new trials are added as they appear [@elliott2017living]. Many were published during the COVID-19 pandemic, some updated monthly. They are worth their cost when the question is a priority, new trials are appearing, and those trials could change the conclusion.
+
+Re-testing at *p* < 0.05 after each new trial is repeated significance testing, and the chance of a false "significant" result somewhere along the way is well above 5%. Even with a treatment that works, the conclusion can flip back and forth:
+
+```{r}
+#| label: fig-living
+#| fig-cap: "A simulated living review: 12 trials of a treatment with a true OR of 0.75, pooled (common effect) after each new trial. Whether the 95% CI excludes 1 changes from one update to the next."
+#| fig-width: 7
+#| fig-height: 4.2
+set.seed(42)
+true_or  <- 0.75; n_trials <- 12
+trial_n  <- sample(80:400, n_trials)
+trial_se <- sqrt(4 / trial_n)                       # approximate SE of a log OR
+trial_y  <- rnorm(n_trials, log(true_or), 0.25)     # observed log ORs
+cumulative <- map_dfr(1:n_trials, function(k) {
+  m <- rma(trial_y[1:k], sei = trial_se[1:k], method = "EE")
+  tibble::tibble(update = k, pooled = exp(coef(m)), lo = exp(m$ci.lb), hi = exp(m$ci.ub),
+                 sig = m$ci.ub < 0)
+})
+ggplot(cumulative, aes(update, pooled, colour = sig)) +
+  geom_hline(yintercept = 1, linetype = 2, colour = "grey60") +
+  geom_hline(yintercept = true_or, linetype = 3, colour = "#041E42") +
+  geom_linerange(aes(ymin = lo, ymax = hi), linewidth = 0.9) +
+  geom_point(size = 2.5) +
+  annotate("text", x = 12, y = true_or - 0.04, label = "true OR = 0.75", hjust = 1, colour = "#041E42") +
+  scale_colour_manual(values = c(`FALSE` = "#de2d26", `TRUE` = clr_post),
+                      labels = c("CI includes 1", "CI excludes 1"), name = NULL) +
+  scale_x_continuous(breaks = 1:12) +
+  labs(x = "Update (trials included so far)", y = "Pooled OR (95% CI)") +
+  theme(legend.position = "top")
+```
+
+Stopping at the first update whose interval excludes 1, or declaring "no effect" while it includes 1, would both be premature. There are two remedies. **Trial sequential analysis**, borrowed from interim monitoring of trials, uses stricter significance boundaries until enough information has accumulated. **Bayesian updating** treats today's posterior as tomorrow's prior and reports at each update the probability of a meaningful effect, which is a statement about the strength of evidence rather than about crossing a threshold. The rest of this chapter applies the same logic, prior plus new data gives posterior, to a single trial.
+
+## Only one trial: the DECAF example {#sec-single-decaf}
+
+Caffeine has long been regarded as proarrhythmic, and patients with atrial fibrillation (AF) are often told to avoid coffee. In the DECAF trial, 200 coffee drinkers with persistent AF or flutter who were having cardioversion were randomised to continue caffeinated coffee (about one cup a day) or to abstain from all caffeine for six months [@wong2025decaf]. The trial was open label. Recurrence of AF or flutter occurred in 47 of 100 patients who continued coffee and 64 of 100 who abstained: hazard ratio (HR) 0.61 (95% CI 0.42 to 0.89), *p* = 0.01. The result was widely reported as showing that coffee protects against AF.
+
+It was surprising for three reasons. It contradicted clinical belief. The prior evidence suggested no large effect either way: a crossover trial in 100 ambulatory adults found no increase in atrial ectopy on caffeinated days (rate ratio 1.09, 95% CI 0.98 to 1.20) [@marcus2023coffee], and a meta-analysis of observational studies found no association with incident AF (pooled RR 0.98, 95% CI 0.88 to 1.09) [@krittanawong2021caffeine]. And the trial was designed to detect the opposite: 80% power for a 41% relative reduction in recurrence with abstinence, from 50% to 29.5%. The paper does not state which arm was expected to do better, but the power calculation, the population (coffee drinkers randomised to abstinence) and the clinical tradition all point to abstinence. An undeclared direction is one of the researcher degrees of freedom that let a result be interpreted after the data are seen [@gelman2013forking].
+
+How should a single surprising trial change what we believe? A meta-analysis combines several sources of evidence weighted by their precision. With one trial, the other source is external evidence, written as a prior distribution. We take three approaches: a frequentist critique of the design, a prior based on the trial's own design, and an empirical prior based on thousands of trials.
+
+```{r}
+#| label: decaf-inputs
+HR <- 0.61; CI_lo <- 0.42; CI_hi <- 0.89
+y_obs <- log(HR)                                        # observed log HR, coffee vs abstinence
+se    <- (log(CI_hi) - log(CI_lo)) / (2 * qnorm(0.975))  # its standard error
+z_obs <- y_obs / se
+round(c(log_HR = y_obs, se = se, se_from_events = sqrt(1 / 47 + 1 / 64), z = z_obs), 3)
+```
+
+The standard error from the confidence interval agrees with the approximation $\text{Var}(\log HR) \approx 1/E_1 + 1/E_2$ from the 47 and 64 events. With equal arms, $s^2 \approx 4/E$, so the precision of a trial is set by its number of events, here about `r round(4 / se^2)`.
+
+## Frequentist design critique: Type S and Type M errors {#sec-single-typem}
+
+Suppose the truth is a realistic, still worthwhile 15% relative reduction (50% to 42.5%, a risk difference of 7.5 percentage points) and we run many DECAF-sized trials.
+
+```{r}
+#| label: fig-sigfilter
+#| fig-cap: "Risk differences in 10,000 simulated trials with 100 patients per arm and a true difference of −7.5 percentage points (green line). Trials reaching p < 0.05 are in purple; DECAF's observed difference is the dashed line."
+#| fig-width: 7
+#| fig-height: 4
+set.seed(629)
+p0 <- 0.50; p1 <- 0.425; n <- 100
+sims <- tibble::tibble(e0 = rbinom(1e4, n, p0), e1 = rbinom(1e4, n, p1)) |>
+  mutate(rd  = (e1 - e0) / n,
+         se  = sqrt(e1 / n * (1 - e1 / n) / n + e0 / n * (1 - e0 / n) / n),
+         sig = abs(rd / se) > 1.96)
+ggplot(sims, aes(rd, fill = sig)) +
+  geom_histogram(binwidth = 0.01, colour = "white", boundary = 0) +
+  geom_vline(xintercept = p1 - p0, linewidth = 1, colour = clr_post) +
+  geom_vline(xintercept = -0.17, linetype = 2, colour = clr_lik, linewidth = 1) +
+  scale_fill_manual(values = c(`FALSE` = "grey70", `TRUE` = clr_sig),
+                    labels = c("p > 0.05", "p < 0.05"), name = NULL) +
+  labs(x = "Observed risk difference", y = "Simulated trials") + theme(legend.position = "top")
+```
+
+With 100 patients per arm, the standard error of a risk difference is about 0.07, so the true effect is only about 1.1 standard errors from zero. A trial reaches significance only when chance adds almost another standard error in the right direction, which happens in `r round(100 * mean(sims$sig))`% of trials: that is the power. The significant trials are, by construction, those in which chance exaggerated the effect; their average absolute difference is `r round(100 * mean(abs(sims$rd[sims$sig])), 1)` percentage points, about `r round(mean(abs(sims$rd[sims$sig])) / 0.075, 1)` times the truth. This is the **winner's curse** [@ioannidis2008winners].
+
+Gelman and Carlin named the two errors that follow from low power [@gelman2014typesm]. Among results that reach significance, a **Type S** (sign) error is an estimate in the wrong direction, and a **Type M** (magnitude) error, or exaggeration ratio, is the expected ratio of the estimate to the true effect. Both depend only on the ratio of the true effect to the standard error, and they can be calculated without simulation:
+
+```{r}
+#| label: retrodesign
+retrodesign <- function(A, s, alpha = 0.05, n.sims = 1e5) {
+  z     <- qnorm(1 - alpha / 2)
+  p.hi  <- 1 - pnorm(z - A / s)              # significant, correct sign
+  p.lo  <- pnorm(-z - A / s)                 # significant, wrong sign
+  power <- p.hi + p.lo
+  est   <- A + s * rnorm(n.sims)             # replicate estimates
+  sig   <- abs(est) > s * z
+  c(power = power, type_s = p.lo / power, type_m = mean(abs(est[sig])) / A)
+}
+s_design <- sqrt(0.5 * 0.5 / 100 + 0.425 * 0.575 / 100)
+set.seed(1)
+retro <- rbind(`Design: RD 20.5%`    = retrodesign(0.205, s_design),
+               `Realistic: RD 7.5%`  = retrodesign(0.075, s_design))
+round(retro, 2)
+```
+
+DECAF had 80% power only for an absolute reduction of 20.5 percentage points, larger than almost any cardiovascular intervention achieves. For a realistic 7.5-point difference its power was about `r round(100 * retro[2, "power"])`%, and a significant result would on average overstate the effect `r round(retro[2, "type_m"], 1)`-fold. DECAF's observed difference of 17 points is therefore quite compatible with a true effect less than half that size.
+
+## Combining the trial with a prior {#sec-single-prior}
+
+### Normal prior and normal likelihood: a two-study meta-analysis {#sec-single-normal}
+
+With the trial summarised as $\hat\theta \sim N(\theta, s^2)$ on the log-HR scale and a prior $\theta \sim N(m_0, s_0^2)$, the posterior is normal with
+
+$$\frac{1}{s_1^2} = \frac{1}{s_0^2} + \frac{1}{s^2}, \qquad m_1 = s_1^2\left(\frac{m_0}{s_0^2} + \frac{\hat\theta}{s^2}\right),$$
+
+a precision-weighted average: exactly a common-effect meta-analysis with the prior as a second "study" (@sec-bayes-ma).
+
+What prior? The investigators' own design assumptions are a ready-made, pre-specified choice. They assumed 50% recurrence with coffee and 29.5% with abstinence. On the log odds ratio scale, coffee versus abstinence, that is $\log\{(0.5/0.5)/(0.295/0.705)\} = 0.871$: centred on harm from coffee. The SD is a judgement. With $s_0 = 0.5$, the prior's 95% range for the ratio is `r sprintf("%.2f to %.2f", exp(0.871 - 1.96 * 0.5), exp(0.871 + 1.96 * 0.5))`, the prior probability that coffee is beneficial is `r sprintf("%.1f%%", 100 * pnorm(0, 0.871, 0.5))`, and, inverting $s^2 \approx 4/E$, the prior carries the information of a trial with about `r round(4 / 0.5^2)` events [@spiegelhalter2004].
+
+```{r}
+#| label: conjugate
+m0 <- 0.871; s0 <- 0.5
+w0 <- 1 / s0^2; w <- 1 / se^2
+m1 <- (w0 * m0 + w * y_obs) / (w0 + w); s1 <- sqrt(1 / (w0 + w))
+ma <- rma(yi = c(m0, y_obs), sei = c(s0, se), method = "EE")     # the same, as a meta-analysis
+rbind(closed_form = exp(c(m1, m1 - 1.96 * s1, m1 + 1.96 * s1)),
+      rma         = exp(c(ma$b, ma$ci.lb, ma$ci.ub))) |> round(2) |> `colnames<-`(c("HR", "lower", "upper"))
+setNames(round(pnorm(log(c(1, 0.9, 0.8)), m1, s1), 2), c("P(HR<1)", "P(HR<0.9)", "P(HR<0.8)"))
+```
+
+```{r}
+#| label: fig-decaf-hr
+#| fig-cap: "Design prior (centred on harm from coffee), DECAF likelihood, and posterior for the HR of coffee versus abstinence. Shaded: P(HR < 0.9)."
+#| fig-width: 8
+#| fig-height: 3.8
+th <- seq(-1.3, 2.4, length.out = 800)
+dd <- bind_rows(
+  tibble::tibble(th, d = dnorm(th, m0, s0),    what = "Prior (design: abstinence better)"),
+  tibble::tibble(th, d = dnorm(th, y_obs, se), what = "Likelihood (DECAF)"),
+  tibble::tibble(th, d = dnorm(th, m1, s1),    what = "Posterior")) |>
+  mutate(what = factor(what, levels = unique(what)))
+ggplot(dd, aes(th, d, colour = what)) +
+  geom_area(data = filter(dd, what == "Posterior", th < log(0.9)), aes(th, d),
+            fill = clr_post, alpha = 0.25, colour = NA, inherit.aes = FALSE) +
+  geom_line(linewidth = 1.1) + geom_vline(xintercept = 0, linetype = 2, colour = "grey50") +
+  scale_colour_manual(values = c(clr_prior, clr_lik, clr_post), name = NULL) +
+  scale_x_continuous(breaks = log(c(0.3, 0.5, 0.75, 1, 1.5, 2.5, 5, 10)),
+                     labels = c(0.3, 0.5, 0.75, 1, 1.5, 2.5, 5, 10)) +
+  labs(x = "HR, coffee vs abstinence (log scale)", y = "Density") + theme(legend.position = "top")
+```
+
+The trial is about `r round(w / w0)` times as precise as the prior, so the posterior, HR `r sprintf("%.2f (95%% CrI %.2f to %.2f)", exp(m1), exp(m1 - 1.96 * s1), exp(m1 + 1.96 * s1))`, lies close to the data. Benefit remains probable, P(HR < 1) = `r sprintf("%.2f", pnorm(0, m1, s1))`, but the evidence is more modest than *p* = 0.01 suggests.
+
+### The absolute scale {#sec-single-rd}
+
+Patients and clinicians think in absolute risks. A binomial model for the two arms puts a prior on the logit risk with coffee, $a \sim N(0, 1.5^2)$ (centred on the design's 50%, with a 95% range of 5% to 95%), and the same design prior on the log odds ratio for abstinence versus coffee, $b \sim N(-0.871, 0.5^2)$. The risk difference, coffee minus abstinence, is $\text{plogis}(a) - \text{plogis}(a + b)$. With two parameters there is no closed form, so the model is fitted with `brms`:
+
+```{r}
+#| label: decaf-brms
+#| eval: false
+library(brms)
+decaf <- tibble::tibble(abst = c(0, 1), events = c(47, 64), n = c(100, 100))
+pri_rd <- c(prior(normal(0, 1.5), class = b, coef = Intercept),
+            prior(normal(-0.871, 0.5), class = b, coef = abst))
+fit_rd <- brm(events | trials(n) ~ 0 + Intercept + abst, data = decaf, family = binomial,
+              prior = pri_rd, chains = 4, iter = 6000, warmup = 1000, seed = 2026)
+draws <- as_draws_df(fit_rd)[, c("b_Intercept", "b_abst")]
+```
+
+The 20,000 posterior draws from that fit are stored with the book:
+
+```{r}
+#| label: decaf-rd
+draws <- read.csv("data/ch21/decaf_rd_draws.csv")
+rd <- plogis(draws$b_Intercept) - plogis(draws$b_Intercept + draws$b_abst)
+round(100 * c(mean = mean(rd), quantile(rd, c(0.025, 0.975))), 1)
+round(c(`P(RD < 0)` = mean(rd < 0), `P(RD < -2%)` = mean(rd < -0.02)), 2)
+```
+
+The trial alone gives a risk difference of −17 percentage points (95% CI −31 to −3). With the design prior it is `r sprintf("%.1f", 100 * mean(rd))` points (95% CrI `r sprintf("%.1f to %+.1f", 100 * quantile(rd, 0.025), 100 * quantile(rd, 0.975))`). The probability of any benefit from coffee is `r sprintf("%.2f", mean(rd < 0))`; of a benefit of at least 2 points (a number needed to treat of 50 or fewer), `r sprintf("%.2f", mean(rd < -0.02))`. As a frequentist cross-check, dividing −17 by the Type M ratio for a realistic effect gives about `r sprintf("%.1f", -17 / retro[2, "type_m"])` points, similar to the Bayesian estimate. Both rest on an assumption about plausible effect sizes: the Type M correction states it as a true effect, the Bayesian analysis as a prior.
+
+### How much does the prior matter? {#sec-single-sensitivity}
+
+```{r}
+#| label: tbl-decaf-sens
+#| tbl-cap: "DECAF combined with five priors for the HR of coffee versus abstinence (normal approximation)."
+post_norm <- function(m0, s0) {
+  w0 <- 1 / s0^2; m <- (w0 * m0 + w * y_obs) / (w0 + w); s <- sqrt(1 / (w0 + w))
+  tibble::tibble(post_hr = exp(m), post_lo = exp(m - 1.96 * s), post_hi = exp(m + 1.96 * s),
+                 p1 = pnorm(0, m, s), p08 = pnorm(log(0.8), m, s))
+}
+hr_design <- log(1 - 0.295) / log(1 - 0.50)        # abstinence vs coffee, proportional hazards
+sens <- tibble::tibble(
+  Prior = c("1. Vague: N(0, 10²)", "2. Sceptical: N(0, 0.5²)",
+            sprintf("3. Design as an HR: N(%.3f, 0.5²)", log(1 / hr_design)),
+            "4. Design as an OR: N(0.871, 0.5²)", "5. Design, held firmly: N(0.871, 0.25²)"),
+  m0 = c(0, 0, log(1 / hr_design), 0.871, 0.871), s0 = c(10, 0.5, 0.5, 0.5, 0.25)) |>
+  mutate(prior_p1 = pnorm(0, m0, s0), post = map2(m0, s0, post_norm)) |> unnest(post)
+sens |>
+  transmute(Prior, `Prior P(HR < 1)` = sprintf("%.2f", prior_p1),
+            `Posterior HR (95% CrI)` = sprintf("%.2f (%.2f to %.2f)", post_hr, post_lo, post_hi),
+            `P(HR < 1)` = sprintf("%.2f", p1), `P(HR < 0.8)` = sprintf("%.2f", p08)) |>
+  kable(align = "lcccc")
+```
+
+A vague prior recovers the trial. A sceptical prior centred on no effect pulls the estimate to `r sprintf("%.2f", sens$post_hr[2])`. The two versions of the design prior, which give coffee little prior chance of benefit, leave a posterior that still favours coffee; only a firmly held design prior removes the benefit (P(HR < 1) = `r sprintf("%.2f", sens$p1[5])`). The probability of a large benefit, P(HR < 0.8), is the quantity most sensitive to the prior, ranging from `r sprintf("%.2f", sens$p08[1])` to `r sprintf("%.2f", min(sens$p08))`. A single trial should be reported with its posterior under a range of defensible priors.
+
+## An empirical Bayes prior from Cochrane trials {#sec-single-eb}
+
+A trial-specific prior needs subject-matter judgement. An alternative asks what effects trials usually find. To compare trials of different outcomes and sizes, work on the **signal-to-noise ratio** scale: SNR = θ/*s*, and the observed $z = \hat\theta / s \sim N(\text{SNR}, 1)$. For DECAF, *z* = `r sprintf("%.2f", z_obs)`.
+
+Van Zwet and colleagues fitted the *z*-values of 23,551 RCTs from the Cochrane Database as a mixture of four normal distributions centred at 0 [@vanzwet2024pvalues]. Since each observed *z* is the true SNR plus noise with SD 1, the SD of the true SNRs in each component is $\sqrt{\text{SD}_z^2 - 1}$. Most trials have small true effects; a few have large ones. One consequence is that the median power of a Cochrane trial against its own true effect is only about 13%, far below the 80% to 90% assumed at the design stage [@vanzwet2021shrinkage].
+
+The posterior for DECAF's SNR reweights each mixture component by how well it predicts the observed *z*, and then shrinks *z* within each component by $B_k = s_k^2/(s_k^2 + 1)$, the normal-normal shrinkage of @sec-single-normal.
+
+```{r}
+#| label: eb
+sd_z  <- c(1.17, 1.74, 2.38, 5.73); p_mix <- c(0.32, 0.31, 0.30, 0.07)
+sd_snr <- sqrt(sd_z^2 - 1)                         # remove the unit noise
+post_w <- p_mix * dnorm(z_obs, 0, sd_z); post_w <- post_w / sum(post_w)
+Bk <- sd_snr^2 / (sd_snr^2 + 1)
+set.seed(2026); N <- 2e5
+comp   <- sample.int(4, N, TRUE, post_w)
+snr_EB <- rnorm(N, Bk[comp] * z_obs, sqrt(Bk[comp]))
+hr_EB  <- exp(snr_EB * se)                         # back to the HR scale
+rbind(prior_weight = p_mix, sd_true_snr = sd_snr, posterior_weight = post_w, shrinkage_B = Bk) |>
+  round(2) |> `colnames<-`(paste0("k=", 1:4))
+round(c(HR = median(hr_EB), quantile(hr_EB, c(0.025, 0.975)),
+        `P(HR<1)` = mean(hr_EB < 1), `P(HR<0.8)` = mean(hr_EB < 0.8)), 2)
+```
+
+The observed *z* of `r sprintf("%.2f", z_obs)` is shrunk to `r sprintf("%.2f", mean(snr_EB))`, which corresponds to *p* ≈ `r sprintf("%.2f", 2 * pnorm(-abs(mean(snr_EB))))`. The HR becomes `r sprintf("%.2f (95%% CrI %.2f to %.2f)", median(hr_EB), quantile(hr_EB, 0.025), quantile(hr_EB, 0.975))`: benefit is still probable, P(HR < 1) = `r sprintf("%.2f", mean(hr_EB < 1))`, but a large benefit is far from certain. This prior says nothing about coffee. Its posterior has a frequency interpretation: among trials like DECAF that observed this *z*, this is how their true effects are distributed. It assumes that DECAF is exchangeable with a typical Cochrane trial.
+
+The same machinery gives Type S, Type M and the chance that a same-size replication would be significant in the same direction, under each prior:
+
+```{r}
+#| label: tbl-four-priors
+#| tbl-cap: "DECAF under four priors on the signal-to-noise scale. Type S: posterior probability that the true effect is on the other side of 1. Type M: median factor by which |z| overstates the true |SNR|. Replication: probability that a same-size repeat is significant in the same direction."
+normal_post_snr <- function(mu0, tau) {
+  B <- tau^2 / (tau^2 + 1); rnorm(N, B * z_obs + (1 - B) * mu0, sqrt(B))
+}
+set.seed(2026)
+snr <- list(`Empirical Bayes (Cochrane)` = snr_EB,
+            `Vague N(0, 10²)`            = normal_post_snr(0, 10),
+            `Sceptical N(0, 1²)`         = normal_post_snr(0, 1),
+            `Design prior`               = normal_post_snr(0.871 / se, 0.5 / se))
+imap_dfr(snr, function(s, nm) {
+  z2 <- s + rnorm(length(s))
+  tibble::tibble(`Prior on SNR` = nm,
+                 `Posterior HR (95% CrI)` = sprintf("%.2f (%.2f to %.2f)", median(exp(s * se)),
+                                                    quantile(exp(s * se), .025), quantile(exp(s * se), .975)),
+                 `Type S` = round(mean(sign(s) != sign(z_obs)), 3),
+                 `Type M` = round(median(abs(z_obs / s)), 2),
+                 Replication = round(mean(z2 < -1.96), 2))
+}) |> kable(align = "lcccc")
+```
+
+Two quite different priors, one built from the investigators' expectation of harm and one from the record of 23,551 trials, lead to the same qualitative conclusion: probable but modest benefit, with an interval that includes no effect, and a replication of the same size would more often than not fail. Agreement across defensible priors is what makes a conclusion robust. Surprising single trials are not rare; several recent trials in major journals contradicted their own power calculations [@brophy2026unexpected].
+
+## Key points {.unnumbered}
+
+1. The Cochrane label signals a rigorous process, not a correct conclusion; check the search date, the completeness of the data and the GRADE certainty.
+2. Similar effect estimates can be turned into very different conclusions.
+3. Living reviews need methods for repeated looks; Bayesian updating, which reports the strength of evidence at each update, is a natural one.
+4. A single trial is still a meta-analysis problem: the trial plus a prior.
+5. With low power, significant results are exaggerated (Type M); retrospective design analysis quantifies by how much.
+6. Report probabilities of clinically meaningful effects, on the absolute scale, under several defensible priors.
+7. An empirical Bayes prior from many trials calibrates a surprising result without subject-matter judgement, assuming the trial is typical.
+
+## Exercises {.unnumbered}
+
+1. Re-run `fig-sigfilter` with 400 patients per arm. What are the power and the Type M ratio now?
+2. Which prior SD for the design prior makes P(HR < 1) equal 0.5? How many "events" would that prior represent?
+3. Using `retrodesign()`, find the smallest true risk difference DECAF had 50% power to detect.
+4. Apply the empirical Bayes calculation to a trial you know with *z* = 3. How much is it shrunk?
+5. Find a recent "surprising" trial in a major journal and repeat this chapter's analysis with its published HR and CI.
+
+## Further reading {.unnumbered}
+
+- @gelman2014typesm on Type S and Type M errors.
+- @vanzwet2024pvalues and @vanzwet2021shrinkage on calibrating trials against the Cochrane database.
+- @spiegelhalter2004 on priors for clinical trials, including sceptical and enthusiastic priors.
+- @brophy2026unexpected for the DECAF analysis and other unexpected trial results.

@@ -1,0 +1,805 @@
+# Finding the Evidence {#sec-search}
+
+```{r}
+#| label: setup-ch02
+#| include: false
+source("_common.R")
+suppressPackageStartupMessages({
+  library(xml2)
+  library(stringr)
+  library(kableExtra)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- explain why and how the protocol and its components can serve as methodological safeguards against bias;
+- list the potential sources a systematic review should consider, and explain why trial registers and clinical study reports matter;
+- build a search strategy from concepts, controlled vocabulary and free text, and explain the trade-off between sensitivity and precision;
+- describe the screening process, distinguish studies from reports, and produce a PRISMA 2020 flow diagram;
+- run a reproducible PubMed search from R and turn its results into a dataset;
+- describe what AI-assisted screening can and cannot yet do.
+
+**R packages:** `rentrez`, `xml2`, `europepmc`, `dplyr`, `ggplot2`, `irr`, `PRISMA2020`.
+:::
+
+Chapter 1 explained why synthesis is needed. This chapter covers its first methodological step: finding all the relevant evidence, without bias. This is a very non-trivial activity. PubMed alone adds more than a million records a year; not all relevant evidence is indexed, or even published; and every choice in a search trades the risk of missing studies against the burden of screening irrelevant or flawed ones.
+
+::: {.callout-important}
+## A biased search produces a biased review
+No statistical method can recover a study that was never found. Errors at this stage propagate through every later step.
+:::
+
+## Starting right {#sec-search-start}
+
+### Why, and who {#sec-search-team}
+
+A systematic review is worth doing because individual decision-makers cannot process the volume of primary literature, and because pre-specified, transparent methods minimize bias. Ideally, new primary research should be commissioned only after a review has shown that a gap exists [@cochrane_handbook]. Many public funding agencies are beginning to enforce this dictum.
+
+A review ideally needs a team. Cochrane will not publish a single-author review, for several reasons: independent duplicate screening reduces selection errors; content expertise and methodological expertise are both needed; involving patients and the public in framing the question can improve its relevance. A diverse team is also a methodological safeguard, as well as an ethical one where conflicts of interest are declared and managed.
+
+### Protocol first, always {#sec-search-protocol}
+
+A registered protocol, written **before** searching begins, is the most important single safeguard against bias. It should specify:
+
+- the question, as PICO and as an estimand (@sec-intro-estimand);
+- inclusion and exclusion criteria;
+- the databases to be searched and a search strategy;
+- the screening process: who screens, how many reviewers, how disagreements are resolved;
+- the data extraction form and the risk-of-bias tools;
+- the planned analyses, including how heterogeneity will be handled, and pre-specified subgroup and sensitivity analyses.
+
+Register it in [PROSPERO](https://www.crd.york.ac.uk/prospero/), the international register of systematic reviews, which is free, searchable (so it also helps avoid duplicate reviews) and time-stamped (so post hoc manipulations become visible). The [Open Science Framework](https://osf.io) is an alternative with a broader scope and version control.
+In late 2026, the Center for Open Science (COS) announced that sustaining OSF's full infrastructure would require roughly $4–5 million per year. Citing tighter financial constraints OSF it was announced that its general-purpose project and file repository involving the upload of new standalone datasets, code repositories, or collaborative file workspaces has been closed. However OSF registries remain open with a narrowed focused mission on preregistering study protocols, hosting preprints, and linking those records to external repositories (like GitHub) where the underlying data and code live.  
+
+Many journals are now increasingly requiring prospective registration.
+
+::: {.callout-warning}
+## A post-hoc protocol is not a protocol
+It is a description of what was done. Without a prior protocol, outcome switching, post-hoc subgroups and selective reporting leave no trace in the final paper, yet each inflates the chance of a false-positive conclusion [@simmons2011].
+:::
+
+## Where to search {#sec-search-sources}
+
+The *Cochrane Handbook* sets a minimum standard of at least two databases and encourages as an extensive a search as possible. [@lefebvre_ch4]. Searching PubMed alone is almost never sufficient to discover all pertinent pbulications.
+
+**Bibliographic databases.**
+
+- **CENTRAL**, the Cochrane Central Register of Controlled Trials: curated records of trials, many identified by hand-searching; the most precise source for randomised trials.
+- **MEDLINE**, via PubMed or Ovid: about 37 million citations, the broadest general coverage.
+- **Embase**: stronger on European literature, pharmacology and adverse effects.
+- **CINAHL**: nursing and allied health, important for interventions delivered by non-physicians.
+
+**Beyond databases.**
+
+- **Trial registers**, for unpublished and ongoing studies: [ClinicalTrials.gov](https://clinicaltrials.gov), the [WHO ICTRP](https://www.who.int/clinical-trials-registry-platform) and [ISRCTN](https://www.isrctn.com).
+- **Regulatory documents**: FDA approval packages, European Public Assessment Reports, and clinical study reports.
+- **Grey literature**: conference abstracts, dissertations, government reports. There remains some debate about including the grey literature. Apart from difficulty in identifying the grey literature, there is always the worry that one reasomn it remains unpublished is quality and bias concerns.
+- **Reference lists** of included studies and of relevant reviews.
+
+### Why trial registers and regulatory documents matter {#sec-search-registers}
+
+Studies with positive results are more likely to be published than those with null results [@easterbrook1991; @dwan2008]. Registers record the *intention* to do a study before its results are known, so they provide the necessary denominator: how many trials were started, how many were published, and whether the primary outcomes in the publication match those registered. Outcome switching between registration and publication is therefore detectable, and its presence a red flag for questionable quality.
+
+It bears underscoring that published reports are only the tip of the data iceberg as the full documents submitted to regulators, often run to thousands of pages per trial. They contain what journal articles only summarize or leave out: patient-level adverse event narratives, all pre-specified analyses, dated protocol amendments and full statistical analysis plans. The seminal example is oseltamivir (Tamiflu). A Cochrane team that obtained the clinical study reports found that earlier reviews, based on a fraction of the data, had overstated the drug's benefits [@jefferson2014]. Clinical study reports can be requested from the European Medicines Agency, through freedom-of-information requests to the FDA, or through initiatives such as AllTrials[@alltrials], an advocacy campaign for trial registration and summary reporting rather than a complete data repository, although these  approaches may be somewhat impractical for most reviews.
+
+## Scope: inclusion and exclusion criteria {#sec-search-scope}
+
+Before searching you must know what you are searching for. This is perhaps best accomplished by the ability to define and operationalize your research question. Here the PICOS approach with clearly defined estimans can be most helpful.     
+
+| Criterion | Too narrow | Too broad |
+|---|---|---|
+| Population | One country or centre | Any adult |
+| Intervention | One exact dose | Any drug in the class |
+| Comparator | Placebo only | Any comparator |
+| Outcome | A surrogate only | Any reported outcome |
+| Study design | Only double-blind trials | Any design |
+| Time | The last five years | No limit, even when the intervention has changed |
+
+: Scoping errors in both directions. {#tbl-scope .striped}
+
+Criteria that are too narrow miss evidence and limit generalisability; criteria that are too broad make the pooled estimate clinically meaningless. Meta-analyses are not immune to issues of generalizability and validity. For example, in a study comparing 19 meta-analyses with 12 large trials on the same questions, the meta-analyses failed to predict the trials' results accurately about 35% of the time [@lelorier1997].
+
+## Designing the search strategy {#sec-search-strategy}
+
+### Why not just use Google? {#sec-search-google}
+
+Google and Google Scholar rank results by opaque, proprietary algorithms and occasionally interspaced with purely mercantile issues and are conssequently not fully reproducible. They favour apparent relevance over completeness, return different results on different days, devices and accounts, lack field-specific indexing (no MeSH, no publication-type filters, no date-of-entry control), favour highly cited papers, and leave no audit trail. In contrast, systematic reviews must also find the inconvenient null results and document their methods saying exactly what was searched, where and when. The output is a bibliographic database with explicit, documented, date-stamped indexing.
+
+### Concepts, synonyms and Boolean logic {#sec-search-boolean}
+
+Most searches combine three concepts:
+
+1. the **population** (who);
+2. the **intervention** or exposure (what);
+3. a **study design** filter (how - randomised trials, cohort studies, and so on).
+
+Synonyms *within* a concept are joined with **OR**, which expands the search; concepts are joined with **AND**, which restricts it.
+
+Each concept should use both controlled vocabulary (MeSH in MEDLINE, Emtree in Embase: curated, hierarchical subject headings, which can be "exploded" to include narrower terms) and free text in titles and abstracts, which catches records not yet indexed, spelling variants and new terminology. For example:
+
+```
+"myocardial infarction"[MeSH Terms]
+  OR "heart attack"[Title/Abstract]
+  OR "myocardial infarction"[Title/Abstract]
+```
+
+### Sensitivity and precision {#sec-search-sensitivity}
+
+Two measures describe a search:
+
+$$
+\text{Sensitivity (recall)} = \frac{\text{relevant records retrieved}}{\text{all relevant records}},
+\qquad
+\text{Precision} = \frac{\text{relevant records retrieved}}{\text{all records retrieved}}.
+$$
+
+The denominator of sensitivity is every relevant study, whether or not the search found it; the denominator of precision is everything the search returned. The two trade off: every restriction that improves precision risks missing studies. Systematic reviews aim for **high sensitivity**. Missing a study is worse than screening another thousand irrelevant records, and sensitive searches may return several thousand records [@lefebvre_ch4].
+
+::: {.callout-tip}
+## Key point
+When in doubt: retrieve more, screen more, miss less.
+:::
+
+### Filters and restrictions {#sec-search-filters}
+
+**Study design filters.** Use validated filters, whose sensitivity and precision are known, rather than inventing your own. The Cochrane Highly Sensitive Search Strategy for randomised trials in MEDLINE comes in a sensitivity-maximising version and a version balancing sensitivity and precision [@lefebvre_ch4]; comparable filters exist for Embase and CINAHL. Do not apply a trial filter to CENTRAL, which already contains only trials.
+
+**Language.** Avoid language restrictions if possible. Excluding studies not published in English can bias the results, the so-called *Tower of Babel* bias[@gregoire1995], where negative studies may be more likely to appear in non-English publications.
+
+**Date.** Restrict dates only when the intervention did not exist before a certain date, or when updating an earlier review.
+
+**Journals.** Restricting to particular journals is almost never justified; important trials appear in unexpected places.
+
+### Peer review of the search {#sec-search-press}
+
+An information specialist should review the search strategy **before** it is run. The PRESS checklist covers the translation of the question, Boolean and proximity operators, subject headings, text words, spelling and syntax, and limits and filters [@mcgowan2016press]. Peer-reviewed strategies contain fewer errors and retrieve more relevant records. Cochrane requires an information specialist's involvement; university health sciences libraries usually offer consultations.
+
+### Documenting the search {#sec-search-document}
+
+Record, for every source:
+
+- the database **and** its platform (PubMed and Ovid MEDLINE are not identical);
+- the date the search was run;
+- the complete strategy, every line and operator;
+- the number of records retrieved.
+
+Then record the deduplication method and the numbers at every stage of the PRISMA flow diagram (@sec-search-prisma). This is not mindless bureaucracy; it is what makes the search reproducible.
+
+The same article may appear in several databases, so records must be **deduplicated** before screening; keep each database's count *before* deduplication for the flow diagram. Reference managers such as EndNote and Zotero deduplicate well; [Rayyan](https://www.rayyan.ai/) and [Covidence](https://www.covidence.org/) are purpose-built for screening, and [ASReview](https://asreview.nl/) uses reliable open-AI techniques of active learning to prioritize records.
+
+## Selecting studies {#sec-search-select}
+
+### Two-stage screening {#sec-search-screening}
+
+Screening applies the pre-specified inclusion criteria to the search results, in two stages, each done independently by at least two reviewers.
+
+1. **Titles and abstracts.** When in doubt, include; the question is resolved at the next stage. Typically 5% to 20% of records pass.
+2. **Full texts.** Each record is assessed against all inclusion criteria, and every exclusion is given a reason (wrong population, intervention, outcome or design; duplicate report). Typically 30% to 70% of full texts are included. Studies excluded at this stage are listed, with reasons, in an appendix.
+
+Disagreements are resolved by discussion or by a third reviewer, and agreement is reported (@sec-search-kappa).
+
+### Studies versus reports {#sec-search-reports}
+
+::: {.callout-important}
+## The unit of synthesis is the study, not the report
+One trial may produce a main efficacy paper, a safety paper, subgroup papers, a cost-effectiveness paper, several conference abstracts and a register entry. These are all *reports* of the *same study*. Counting them separately inflates the number of studies and double-counts participants. Link reports to studies before extracting data, using the trial registration number, authors, numbers of participants and dates [@lefebvre_ch4].
+:::
+
+### The PRISMA flow diagram {#sec-search-prisma}
+
+[The PRISMA 2020 reporting guideline](https://www.prisma-statement.org/prisma-2020) requires a flow diagram showing, at each stage, how many records were identified (per database, and from other sources), how many remained after deduplication, how many were excluded at title and abstract screening, how many full texts were assessed and excluded (with reasons), and how many studies were included in the review and in the meta-analysis [@page2021prisma].
+
+Quarto can draw the flow diagram directly with [Mermaid](https://mermaid.js.org/), without any R package. The numbers here are illustrative; @sec-search-loop shows how to generate them from the search itself.
+
+```{mermaid}
+%%| label: fig-prisma-mermaid
+%%| fig-cap: "A PRISMA-style flow diagram drawn with Mermaid (illustrative numbers)."
+flowchart TD
+  A["Records from databases<br/>CENTRAL = 841<br/>MEDLINE = 1923<br/>Embase = 2417"] --> B
+  A2["Other sources<br/>Registers = 142<br/>Grey literature = 37"] --> B
+  B["After deduplication<br/>n = 3961"] --> C
+  C["Titles and abstracts screened<br/>n = 3961"] --> D
+  C --> E["Excluded<br/>n = 3541"]
+  D["Full texts assessed<br/>n = 420"] --> F
+  D --> G["Excluded, with reasons<br/>Wrong population: 189<br/>Wrong intervention: 97<br/>Wrong outcome: 62<br/>Duplicate study: 30<br/>n = 378"]
+  F["Studies included in the review<br/>n = 42"] --> H
+  H["Studies included in the meta-analysis<br/>n = 38"]
+```
+
+The `PRISMA2020` package draws the official PRISMA 2020 template [@haddaway2022prisma]. The `PRISMA_data()` function expects the package's full template, so the simplest approach is to read the template and overwrite only the counts you have:
+
+```{r}
+#| label: prisma2020
+#| eval: false
+library(PRISMA2020)
+
+# Start from the package's template and overwrite the counts
+csv_file   <- system.file("extdata", "PRISMA.csv", package = "PRISMA2020")
+flow_input <- read.csv(csv_file)
+set_n <- function(df, field, n) { df$n[df$data == field] <- n; df }
+
+flow_input <- flow_input |>
+  set_n("database_results",         4823) |>
+  set_n("register_results",          142) |>
+  set_n("duplicates",               1004) |>
+  set_n("records_screened",         3961) |>
+  set_n("records_excluded",         3541) |>
+  set_n("dbr_sought_reports",        420) |>
+  set_n("dbr_notretrieved_reports",    0) |>
+  set_n("dbr_assessed",              420) |>
+  set_n("dbr_excluded",              378) |>
+  set_n("new_studies",                42) |>
+  set_n("new_reports",                42) |>
+  set_n("total_studies",              42) |>
+  set_n("total_reports",              42) |>
+  set_n("total_studies_ma",           38) |>
+  set_n("total_reports_ma",           38)
+
+flow_data <- PRISMA_data(flow_input)
+PRISMA_flowdiagram(flow_data,
+                   interactive   = TRUE,
+                   previous      = FALSE,   # not an update of an earlier review
+                   other         = FALSE,   # no separate "other methods" arm
+                   meta_analysis = TRUE)    # show the meta-analysis box
+```
+
+![The resulting PRISMA 2020 flow diagram.](images/ch02/02_Rplot.png){#fig-prisma2020 width="85%" fig-alt="PRISMA 2020 flow diagram with identification, screening and included boxes."}
+
+### Agreement between reviewers {#sec-search-kappa}
+
+Agreement between two screeners is usually summarised by Cohen's κ, which corrects the observed agreement $P_o$ for the agreement $P_e$ expected by chance:
+
+$$
+\kappa = \frac{P_o - P_e}{1 - P_e}.
+$$
+
+Values are conventionally described as slight (below 0.20), fair (0.21 to 0.40), moderate (0.41 to 0.60), substantial (0.61 to 0.80) and almost perfect (above 0.80) [@landis1977].
+
+The calculation is simple enough to do by hand. Suppose two reviewers screen 10 records (1 = include):
+
+```{r}
+#| label: kappa-hand
+reviewer1 <- c(1, 0, 1, 1, 0, 1, 0, 0, 1, 1)
+reviewer2 <- c(1, 0, 1, 0, 0, 1, 0, 1, 1, 1)
+
+p_o <- mean(reviewer1 == reviewer2)                  # observed agreement
+p_e <- mean(reviewer1) * mean(reviewer2) +           # both include by chance
+       (1 - mean(reviewer1)) * (1 - mean(reviewer2)) # both exclude by chance
+kappa <- (p_o - p_e) / (1 - p_e)
+round(c(observed = p_o, chance = p_e, kappa = kappa), 2)
+```
+
+The reviewers agree on `r round(100 * p_o)`% of records, but `r round(100 * p_e)`% agreement would be expected by chance alone, so κ = `r round(kappa, 2)`, "moderate". The `irr` package gives the same result, with a single line of code:
+
+```{r}
+#| label: kappa-irr
+#| eval: !expr requireNamespace("irr", quietly = TRUE)
+irr::kappa2(cbind(reviewer1, reviewer2))
+```
+
+::: {.callout-warning}
+## κ depends on prevalence
+When eligible records are rare, as they usually are in screening, κ can be low even when the reviewers agree on almost every record. Report the raw percentage agreement alongside κ, and resolve every disagreement.
+:::
+
+## Searching from R {#sec-search-r}
+
+### Why code a search? {#sec-search-why-code}
+
+A search run through a web interface is reproducible only if the exact strategy is recorded. A search written as code is reproducible by construction, and it brings other advantages:
+
+- **reproducibility**: the script and its date are the exact record of what was done;
+- **scale**: the same search can be run across many journals or years at once;
+- **automation**: searches can be rerun on a schedule, which matters for living reviews (@sec-search-current) or for the ever demanding ["reviewer 2"](https://pmc.ncbi.nlm.nih.gov/articles/PMC8505560/);
+- **integration**: results arrive in R as data, ready for screening and for counting in the flow diagram.
+
+Several packages give access to bibliographic databases: `rentrez` (the NCBI Entrez API, used by PubMed), `xml2` (to parse the XML that PubMed returns), `easyPubMed` (a higher-level PubMed wrapper), `europepmc` (Europe PMC), and `wosr` and `rscopus` (Web of Science and Scopus, which require institutional access or an API key).
+
+### PubMed query syntax {#sec-search-syntax}
+
+PubMed queries use field tags:
+
+| Tag | Meaning |
+|---|---|
+| `[MeSH Terms]` | Controlled vocabulary |
+| `[Title/Abstract]` | Free text in the title or abstract |
+| `[TA]` | Journal title abbreviation |
+| `[PDAT]` | Publication date |
+| `[PT]` | Publication type |
+| `[AU]` | Author |
+
+: PubMed field tags. {#tbl-tags .striped}
+
+Boolean operators (`AND`, `OR`, `NOT`) must be in capitals; quotation marks enclose a phrase; an asterisk truncates (`cardio*`). Test every query in the PubMed web interface before using it in code. A typical query looks like this:
+
+```
+("cardiovascular diseases"[MeSH Terms]
+   OR "heart failure"[MeSH Terms]
+   OR cardiovascular[Title/Abstract])
+AND "randomized controlled trial"[PT]
+AND "humans"[MeSH Terms]
+AND (2020/01/01:3000/12/31[PDAT])
+NOT ("case reports"[PT] OR "letter"[PT])
+```
+
+### Querying PubMed with `rentrez` {#sec-search-rentrez}
+
+A coded query search takes three steps: count the matching records, retrieve their PubMed identifiers (PMIDs), and fetch the records themselves. The code below queries a live database, so it is not run when the book is built; its results would change from day to day.
+
+```{r}
+#| label: rentrez-steps
+#| eval: false
+library(rentrez)
+library(xml2)
+
+query <- '("heart failure"[MeSH Terms] OR "atrial fibrillation"[MeSH Terms])
+          AND "randomized controlled trial"[Publication Type]
+          AND "humans"[MeSH Terms]
+          AND (2022/01/01:2024/12/31[PDAT])'
+
+# 1. Count the matching records (retmax = 0 returns the count only)
+res <- entrez_search(db = "pubmed", term = query, retmax = 0)
+res$count               # total number of records matching the query
+res$QueryTranslation    # the query as PubMed actually interpreted it
+
+# 2. Retrieve the PMIDs
+pmids <- entrez_search(db = "pubmed", term = query,
+                       retmax = 500, sort = "pub date")$ids
+
+# 3. Fetch the records as XML (at most 200 per request)
+xml_raw <- entrez_fetch(db = "pubmed", id = pmids[1:50],
+                        rettype = "xml", parsed = FALSE)
+records <- xml_find_all(read_xml(xml_raw), ".//PubmedArticle")
+length(records)
+```
+
+What does `entrez_search()` return? An object of class `esearch`, which is an ordinary R list. Its main elements are:
+
+- `count`: the total number of records in PubMed that match the query. This is the number to report in the PRISMA flow diagram.
+- `ids`: a character vector of PMIDs. It holds at most `retmax` of them (20 by default), so `length(res$ids)` is usually *not* the size of the search.
+- `retmax`: how many PMIDs were actually returned.
+- `QueryTranslation`: the query as PubMed actually ran it, after its automatic term mapping. PubMed silently expands and rewrites terms, so this is the true record of what was searched and is worth saving.
+
+The elements are extracted with `$`, as for any list: `res$count` is a single number and `res$ids` a vector. Setting `retmax = 0` asks for the count only, which is the cheapest way to see how large a search is before downloading anything. Typing `str(res)` in the console shows the whole object.
+
+Each record is an XML document. Two small functions extract the fields we need into one row of a data frame:
+
+```{r}
+#| label: parse-functions
+# Extract the text of the first node matching an XPath, or NA if absent
+extract_text <- function(node, xpath) {
+  result <- xml_find_first(node, xpath)
+  if (inherits(result, "xml_missing")) return(NA_character_)
+  xml_text(result)
+}
+
+# One PubMed record -> one row
+parse_article <- function(node) {
+  year <- extract_text(node, ".//PubDate/Year")
+  if (is.na(year)) year <- extract_text(node, ".//PubDate/MedlineDate")
+  data.frame(
+    PMID          = extract_text(node, ".//PMID"),
+    Title         = extract_text(node, ".//ArticleTitle"),
+    Journal       = extract_text(node, ".//Journal/Title"),
+    JournalAbbrev = extract_text(node, ".//Journal/ISOAbbreviation"),
+    Year          = year,
+    Abstract      = paste(xml_text(xml_find_all(node, ".//Abstract/AbstractText")),
+                          collapse = " "),
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+### A reusable search function {#sec-search-function}
+
+The functions below wrap these steps. `build_query()` assembles the query from MeSH terms, optional journals and dates. `fetch_rcts()` counts the matching records, fetches them in batches of 200 (pausing between requests to respect NCBI's limit of three requests per second), parses them, and saves two files: the records, as a CSV file, and a one-line *search log* recording the database, the date, the exact query, the count PubMed reported and the number of records actually downloaded. The log is what later feeds the flow diagram (@sec-search-loop), so no count is ever typed by hand.
+
+```{r}
+#| label: fetch-rcts
+# Assemble a PubMed query from its parts
+build_query <- function(mesh_terms, start, end, journals = NULL) {
+  pop_clause <- paste0("(", paste(sprintf('"%s"[MeSH Terms]', mesh_terms),
+                                  collapse = " OR "), ")")
+  journal_clause <- if (is.null(journals)) "" else
+    paste0(" AND (", paste(sprintf('"%s"[TA]', journals), collapse = " OR "), ")")
+  paste0(
+    pop_clause, journal_clause,
+    ' AND "randomized controlled trial"[Publication Type]',
+    ' AND "humans"[MeSH Terms]',
+    sprintf(" AND (%s:%s[PDAT])", start, end),
+    ' NOT ("case reports"[Publication Type] OR "letter"[Publication Type])'
+  )
+}
+
+# Write a one-line record of what was searched, when, and how much was found
+write_search_log <- function(query, count, n_fetched, log_csv) {
+  log <- data.frame(database  = "MEDLINE (PubMed, via rentrez)",
+                    date      = as.character(Sys.Date()),
+                    query     = query,
+                    count     = count,       # what PubMed reported
+                    n_fetched = n_fetched)   # what we actually downloaded
+  write.csv(log, log_csv, row.names = FALSE)
+  invisible(log)
+}
+
+fetch_rcts <- function(mesh_terms, start, end, journals = NULL,
+                       retmax = 5000, out_csv = NULL) {
+  # 1. Build the query
+  query <- build_query(mesh_terms, start, end, journals)
+
+  # 2. Count the records, then retrieve the PMIDs
+  res <- rentrez::entrez_search(db = "pubmed", term = query, retmax = 0)
+  ids <- rentrez::entrez_search(db = "pubmed", term = query,
+                                retmax = min(res$count, retmax),
+                                sort = "pub date")$ids
+
+  # 3. Fetch and parse in batches of 200
+  batches <- split(ids, ceiling(seq_along(ids) / 200))
+  results <- lapply(batches, function(batch) {
+    xml_raw <- rentrez::entrez_fetch(db = "pubmed", id = batch,
+                                     rettype = "xml", parsed = FALSE)
+    Sys.sleep(0.34)                       # at most 3 requests per second
+    recs <- xml_find_all(read_xml(xml_raw), ".//PubmedArticle")
+    do.call(rbind, lapply(recs, parse_article))
+  })
+  df <- do.call(rbind, results)
+
+  # 4. Save the records and the search log (data/x.csv -> data/x_log.csv)
+  if (!is.null(out_csv)) {
+    dir.create(dirname(out_csv), recursive = TRUE, showWarnings = FALSE)
+    write.csv(df, out_csv, row.names = FALSE)
+    write_search_log(query, res$count, nrow(df),
+                     sub("\\.csv$", "_log.csv", out_csv))
+  }
+  df
+}
+```
+
+We use it to find randomised trials in five cardiovascular conditions published in six general and cardiology journals in 2023 and 2024. The search was run once and saved; the book reads the saved copies, so its numbers do not change each time it is rebuilt. To rerun the search, delete `data/cv_rcts_demo.csv` or its log, `data/cv_rcts_demo_log.csv`.
+
+```{r}
+#| label: run-search
+# Rerun the search only if either saved file is missing
+if (!file.exists("data/cv_rcts_demo.csv") ||
+    !file.exists("data/cv_rcts_demo_log.csv")) {
+  cv_rcts <- fetch_rcts(
+    mesh_terms = c("heart failure", "atrial fibrillation",
+                   "coronary artery disease", "hypertension", "stroke"),
+    journals   = c("N Engl J Med", "Lancet", "JAMA", "BMJ",
+                   "JAMA Cardiol", "Circulation"),
+    start      = "2023/01/01",
+    end        = "2024/12/31",
+    out_csv    = "data/cv_rcts_demo.csv")
+}
+cv_rcts <- read.csv("data/cv_rcts_demo.csv", stringsAsFactors = FALSE)
+nrow(cv_rcts)
+```
+
+The search log saved alongside the records documents the search:
+
+```{r}
+#| label: search-log
+search_log <- read.csv("data/cv_rcts_demo_log.csv", stringsAsFactors = FALSE)
+search_log |>
+  select(database, date, count, n_fetched) |>
+  kable(col.names = c("Database", "Date searched", "Records reported", "Records downloaded"))
+```
+
+The two counts should agree. If fewer records were downloaded than PubMed reported, `retmax` was too small, or some records were not journal articles (for instance book chapters, which `parse_article()` skips); either way the difference must be explained before screening starts. The full query is kept in `search_log$query`, ready to be pasted into the review's search appendix.
+
+The search retrieved `r nrow(cv_rcts)` articles. @tbl-cv-rcts shows the first few. Notice that although we requested RCTs from 2023-24, the first few entries are from 2025. This arises as in PubMed, [PDAT] matches a record if either its online publication date (EpubDate) or its print issue date falls inside 2023/01/01:2024/12/31 and thus RCTs published online ahead of print in late 2024 (for instance, November or December 2024) are indexed with a 2024 electronic [PDAT], but are later assigned to a formal print issue in early 2025.
+
+```{r}
+#| label: tbl-cv-rcts
+#| tbl-cap: "The first four records retrieved."
+cv_rcts |>
+  select(PMID, Title, JournalAbbrev, Year) |>
+  head(4) |>
+  mutate(Title = str_trunc(Title, 70)) |>
+  kable(col.names = c("PMID", "Title", "Journal", "Year"))
+```
+
+Because the results are data, they can be summarised like any other data (@fig-cv-rcts).
+
+```{r}
+#| label: fig-cv-rcts
+#| fig-cap: "Randomised trials retrieved, by journal and year."
+#| fig-width: 7
+#| fig-height: 4
+cv_rcts |>
+  count(JournalAbbrev, Year) |>
+  ggplot(aes(x = factor(Year), y = n, fill = JournalAbbrev)) +
+  geom_col(position = "dodge") +
+  scale_fill_brewer(palette = "Set2") +
+  labs(x = "Year", y = "Number of trials", fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+A sudden drop in the most recent period usually reflects publication lag rather than fewer trials; journals that dominate are worth prioritising for citation chasing.
+
+### Europe PMC {#sec-search-epmc}
+
+`rentrez` queries the same database as the PubMed website. The `europepmc` package queries Europe PMC, which overlaps with PubMed but adds preprints (bioRxiv, medRxiv), full-text search of open-access articles, citation links and links to deposited datasets. As before, the search was run once and saved.
+
+```{r}
+#| label: epmc
+if (!file.exists("data/epmc_hf_trials.csv")) {
+  epmc_hf <- europepmc::epmc_search(
+    query  = 'MESH:"Heart Failure" AND PUB_TYPE:"Clinical Trial" AND FIRST_PDATE:[2022 TO 2024]',
+    limit  = 500,
+    output = "parsed")
+  write.csv(epmc_hf, "data/epmc_hf_trials.csv", row.names = FALSE)
+}
+epmc_hf <- read.csv("data/epmc_hf_trials.csv", stringsAsFactors = FALSE)
+epmc_hf |>
+  select(title, journalTitle, pubYear, pmid) |>
+  head(3) |>
+  mutate(title = str_trunc(title, 70)) |>
+  kable(col.names = c("Title", "Journal", "Year", "PMID"))
+```
+
+::: {.callout-warning}
+## API keys
+Without an NCBI API key you may make three requests per second which explains the `Sys.sleep(0.34)` linde of code in the above `fetch-rct()`; with an API you may make ten. requests per second. Register at [ncbi.nlm.nih.gov/account](https://www.ncbi.nlm.nih.gov/account/), then store the key in your `.Renviron` file (`ENTREZ_KEY=...`), where `rentrez` finds it automatically. Never put API keys in scripts or commit them to version control.
+:::
+
+## AI-assisted screening {#sec-search-ai}
+
+Machine learning and large language models (LLMs) are increasingly used to help with screening.
+
+- [ASReview](https://asreview.nl) is open source and runs locally: after you label a few dozen records, an active-learning model ranks the rest so that likely inclusions are seen first.
+- [Rayyan](https://rayyan.ai) is web-based, with a free tier; it suggests decisions that reviewers confirm.
+- [Covidence](https://covidence.org) covers the whole workflow, from import to screening, extraction and risk of bias.
+- A custom LLM pipeline can send each abstract, with the inclusion criteria, to a model through its API and record a decision and reason for every record.
+
+These tools can classify abstracts quickly against well-defined criteria, prioritise records for human review, and draft data extraction for human checking. They cannot yet replace duplicate human review without validated error rates, apply ambiguous criteria consistently, assess risk of bias, or guarantee that no relevant study is missed.
+
+::: {.callout-warning}
+## Validate before you rely on it
+If an automated screener is to replace one of the two human reviewers, first measure its sensitivity against human decisions on a labelled sample of records from your own review, and report it. Methods guidance in this area is changing quickly; check the current Cochrane guidance before you start.
+:::
+
+## Closing the loop: from search to flow diagram {#sec-search-loop}
+
+The flow diagram in @sec-search-prisma used numbers typed by hand. In a scripted review, every number is a variable produced by the search and screening code, and is never retyped. How each number is obtained depends on the source: some databases can be queried from R, others cannot.
+
+### MEDLINE: counted by the search code
+
+The PubMed search in @sec-search-function saved its own log, so the MEDLINE count is simply read from the saved records and checked against the log:
+
+```{r}
+#| label: count-medline
+medline_n <- nrow(cv_rcts)        # records downloaded = records entering screening
+if (medline_n < search_log$count) {
+  warning("Fewer records downloaded than PubMed reported: check retmax")
+}
+medline_n
+```
+
+PRISMA asks for the number of records *identified* in each source, that is, the records that were brought into the review. That is why `nrow(cv_rcts)` rather than `search_log$count` is used, with a check that the two agree.
+
+### CENTRAL and Embase: counted from exported files
+
+CENTRAL and Embase cannot be searched from R in the same way, for reasons that have nothing to do with R itself.
+
+- **MEDLINE is a public resource.** It is produced by the US National Library of Medicine, and NCBI provides a free, documented web interface for programs (the E-utilities API), open to anyone without a login. `rentrez` is simply an R wrapper around that API.
+- **Embase is a commercial database.** It is owned by Elsevier and reached through Embase.com or Ovid under an institutional subscription. The subscription covers searching through the web interface by a person; programmatic access, where offered at all, requires a separate agreement and key, and the licence terms generally forbid automated bulk querying or scraping. There is no R package for it.
+- **CENTRAL is also a licensed product.** It is part of the Cochrane Library, published by Wiley, and is searched through the Cochrane Library website or through Ovid or EBSCO. None of these offers a public search API.
+- **The search syntax differs.** Each platform has its own syntax and controlled vocabulary (Emtree in Embase rather than MeSH), so the MEDLINE query cannot simply be reused. Each strategy is translated by hand, ideally with an information specialist (@sec-search-press).
+
+The workflow for these databases therefore has a manual step, but it can still be reproducible:
+
+1. Run the final strategy in the platform's web interface, and record the date, the platform and the number of hits shown on screen.
+2. Copy the complete strategy, line by line, into the search appendix.
+3. Export **every** record, not only a selection, in RIS format (a plain-text exchange format that every reference manager reads). Most platforms cap the number of records per export, so a large search is exported in several files.
+4. Save the files **unmodified**, with the database and date in the name (for example `data/raw/embase_2026-11-15_part1.ris`), and keep them under version control. The export, not the on-screen number, is the permanent record of the search: running the same strategy later will give a different count.
+5. Let R count the records in the files. If the count differs from the number shown on screen, an export file is probably missing.
+
+Each record in an RIS file begins with a `TY  - ` (type) line, so counting records is simply counting those lines. In practice a package such as `synthesisr` reads the files into a data frame, which is also what deduplication and screening need. The book has no CENTRAL or Embase exports, so this code is not run:
+
+```{r}
+#| label: count-exports
+#| eval: false
+library(synthesisr)
+
+# All export files for each database (several files if the export was split)
+central_files <- list.files("data/raw", pattern = "^central_.*\\.ris$", full.names = TRUE)
+embase_files  <- list.files("data/raw", pattern = "^embase_.*\\.ris$",  full.names = TRUE)
+
+# Read them into data frames, one row per record
+central_refs <- read_refs(central_files)
+embase_refs  <- read_refs(embase_files)
+central_n <- nrow(central_refs)
+embase_n  <- nrow(embase_refs)
+
+# The same count without any package: one "TY  - " line per record
+count_ris <- function(files) {
+  sum(vapply(files, function(f) sum(grepl("^TY  - ", readLines(f, warn = FALSE))),
+             numeric(1)))
+}
+count_ris(central_files)
+```
+
+Trial registers lie in between: ClinicalTrials.gov has a free public API and can be searched from code, whereas most other registers and grey-literature sources are searched by hand and counted from exports in the same way.
+
+### Assembling the counts
+
+All the numbers then go into a single object. MEDLINE is the real count from our search. Because the book has no CENTRAL, Embase, register or screening data, those numbers are placeholders; in your own review they would come from your export files and screening decisions.
+
+```{r}
+#| label: counts
+# Placeholders for sources searched by hand (in a real review, from the
+# export files, as in the count-exports chunk above)
+central_n   <- 841
+embase_n    <- 2417
+registers_n <- 142
+greylit_n   <- 37
+
+# Placeholders for the screening results
+n_duplicates <- 1004                        # removed by deduplication
+passed_ta_df <- data.frame(id = 1:420)      # passed title/abstract screening
+included_df  <- data.frame(id = 1:42,       # included after full-text review
+                           in_meta_analysis = c(rep(TRUE, 38), rep(FALSE, 4)))
+ft_reasons   <- c("Wrong population"   = 189,   # reasons for full-text exclusion
+                  "Wrong intervention" = 97,
+                  "Wrong outcome"      = 62,
+                  "Duplicate study"    = 30)
+
+# One object holding every number in the flow diagram
+counts <- list(central = central_n, medline = medline_n, embase = embase_n,
+               registers = registers_n, greylit = greylit_n)
+counts$identified  <- central_n + medline_n + embase_n + registers_n + greylit_n
+counts$duplicates  <- n_duplicates
+counts$screened    <- counts$identified - n_duplicates
+counts$full_text   <- nrow(passed_ta_df)
+counts$ta_excluded <- counts$screened - counts$full_text
+counts$included    <- nrow(included_df)
+counts$ft_excluded <- counts$full_text - counts$included
+counts$meta        <- sum(included_df$in_meta_analysis)
+
+# Internal consistency check: exclusion reasons must add up
+stopifnot(sum(ft_reasons) == counts$ft_excluded)
+str(counts)
+```
+
+Every derived number (records screened, records excluded) is computed from the others rather than typed, and `stopifnot()` stops the script if the numbers do not add up, a check that hand-typed diagrams never get.
+
+::: {.callout-note}
+## Why these numbers differ from @fig-prisma-mermaid
+The diagram below shows MEDLINE = `r counts$medline`, not 1923 as in @fig-prisma-mermaid. That figure used illustrative numbers; this one uses the real result of the search in @sec-search-function, which was deliberately narrow (six journals, two years), so it is far smaller than a real review's MEDLINE search would be. The totals after deduplication and screening change accordingly. The difference is the point of this section: the diagram follows the data.
+:::
+
+### Drawing the diagrams from `counts`
+
+The Mermaid diagram of @sec-search-prisma becomes a template. `glue()` inserts each value of `counts` where its name appears in braces, and the chunk option `output: asis` passes the result to Quarto as a Mermaid block, which Quarto draws exactly as if it had been typed:
+
+```{r}
+#| label: prisma-mermaid-auto
+#| output: asis
+library(glue)
+
+# Exclusion reasons, one per line inside the box
+reasons <- paste(glue("{names(ft_reasons)}: {ft_reasons}"), collapse = "<br/>")
+
+mermaid_code <- glue('
+flowchart TD
+  A["Records from databases<br/>CENTRAL = {counts$central}<br/>MEDLINE = {counts$medline}<br/>Embase = {counts$embase}"] --> B
+  A2["Other sources<br/>Registers = {counts$registers}<br/>Grey literature = {counts$greylit}"] --> B
+  B["Records identified: n = {counts$identified}<br/>Duplicates removed: n = {counts$duplicates}"] --> C
+  C["Titles and abstracts screened<br/>n = {counts$screened}"] --> D
+  C --> E["Excluded<br/>n = {counts$ta_excluded}"]
+  D["Full texts assessed<br/>n = {counts$full_text}"] --> F
+  D --> G["Excluded, with reasons<br/>{reasons}<br/>n = {counts$ft_excluded}"]
+  F["Studies included in the review<br/>n = {counts$included}"] --> H
+  H["Studies included in the meta-analysis<br/>n = {counts$meta}"]
+')
+
+cat("```{mermaid}", mermaid_code, "```", sep = "\n")
+```
+
+Outside Quarto (for instance in the RStudio viewer), the same `mermaid_code` can be drawn with `DiagrammeR::mermaid(mermaid_code)`.
+
+The official PRISMA 2020 template works the same way: the code of @sec-search-prisma is unchanged except that every typed number is replaced by an element of `counts`. The result is @fig-prisma2020-auto; compare it with the hand-typed @fig-prisma2020.
+
+```{r}
+#| label: fig-prisma2020-auto
+#| fig-cap: "The official PRISMA 2020 flow diagram, drawn from the `counts` object."
+#| out-width: "100%"
+#| out-height: "850px"
+library(PRISMA2020)
+
+set_n <- function(df, field, n) { df$n[df$data == field] <- n; df }
+csv_file <- system.file("extdata", "PRISMA.csv", package = "PRISMA2020")
+
+flow_input <- read.csv(csv_file) |>
+  set_n("database_results",  counts$central + counts$medline + counts$embase) |>
+  set_n("register_results",  counts$registers) |>
+  set_n("duplicates",        counts$duplicates) |>
+  set_n("records_screened",  counts$screened) |>
+  set_n("records_excluded",  counts$ta_excluded) |>
+  set_n("dbr_sought_reports",       counts$full_text) |>
+  set_n("dbr_notretrieved_reports", 0) |>
+  set_n("dbr_assessed",      counts$full_text) |>
+  set_n("dbr_excluded",      counts$ft_excluded) |>
+  set_n("new_studies",       counts$included) |>
+  set_n("new_reports",       counts$included) |>
+  set_n("total_studies",     counts$included) |>
+  set_n("total_reports",     counts$included) |>
+  set_n("total_studies_ma",  counts$meta) |>
+  set_n("total_reports_ma",  counts$meta)
+
+# Grey literature is folded into the screened total here; PRISMA 2020 can
+# show it in its own "other methods" arm with other = TRUE
+PRISMA_flowdiagram(PRISMA_data(flow_input),
+                   interactive = TRUE, previous = FALSE,
+                   other = FALSE, meta_analysis = TRUE)
+```
+
+Change the search, rerun the script, and every diagram and number in the report updates together: rerun `fetch_rcts()` with a new date range and the MEDLINE box, the screening totals and the inline numbers in the text all follow, with no number retyped.
+
+## Keeping the search current {#sec-search-current}
+
+A review starts to go out of date the day its search is run. There are three ways to keep it current:
+
+1. **Search alerts.** PubMed's "Create alert" emails new records matching a saved search.
+2. **Scheduled reruns.** A scripted search can be rerun automatically, for example with a scheduled job or GitHub Actions, and new records flagged.
+3. **Living systematic reviews**, which are updated continuously as new evidence appears, with pre-specified rules for when the analysis is redone [@elliott2017living].
+
+With `fetch_rcts()`, an update is just a new date range:
+
+```{r}
+#| label: update-search
+#| eval: false
+last_run <- as.Date("2024-12-01")
+today    <- Sys.Date()
+new_results <- fetch_rcts(
+  mesh_terms = "heart failure",
+  start      = format(last_run, "%Y/%m/%d"),
+  end        = format(today, "%Y/%m/%d"),
+  out_csv    = paste0("data/update_", today, ".csv"))
+cat(nrow(new_results), "new articles since", format(last_run), "\n")
+```
+
+Searches should be updated shortly before a review is submitted, and in any case no more than 12 months before publication [@lefebvre_ch4].
+
+## Common mistakes {#sec-search-mistakes}
+
+| Mistake | Remedy |
+|---|---|
+| Searching only PubMed | Add CENTRAL, Embase and trial registers |
+| Using MeSH only | Add title and abstract synonyms |
+| Restricting language without justification | Search all languages; translate when needed |
+| Screening before deduplicating | Deduplicate all exports first |
+| Not recording the date of each search | Record it, or let the script do so with `Sys.Date()` |
+| Changing the strategy after seeing results | Finalise the strategy before the first run; document amendments |
+| Not saving the complete strategy | Export it and keep it under version control |
+| Adding exclusion criteria after screening | Pre-specify them in the registered protocol; document any deviations |
+
+: Common search mistakes and their remedies. {#tbl-mistakes .striped}
+
+## Key points {.unnumbered}
+
+1. A biased search produces a biased review; no analysis can recover a missing study.
+2. Register the protocol before running the first search.
+3. Search several databases, trial registers and regulatory sources, not PubMed alone.
+4. Favour sensitivity over precision: screen more, miss less.
+5. The unit of synthesis is the study, not the report.
+6. Code the search: reproducibility is the point, not an option.
+7. Living reviews need living searches, and automation helps.
+
+## Exercises {.unnumbered}
+
+1. Choose a clinical question of your own and write it as an estimand (@sec-intro-estimand). Translate it into a PubMed query with population, intervention and design concepts, using MeSH terms and free text for each.
+2. Run your query with `fetch_rcts()` (or the three `rentrez` steps). Record the date and the number of hits. Read 10 abstracts and note which would be genuinely difficult to classify against your inclusion criteria.
+3. Ask a colleague to screen the same 10 abstracts independently. Calculate your percentage agreement and κ. Why might κ be low even if you agree on most records?
+4. Look up the trial registration of one included trial on ClinicalTrials.gov. Do the registered primary outcomes match the published ones?
+
+## Further reading {.unnumbered}
+
+- @lefebvre_ch4, Chapter 4 of the *Cochrane Handbook*: the standard reference on searching and selecting studies.
+- @mcgowan2016press for the PRESS checklist.
+- @page2021prisma and @haddaway2022prisma for PRISMA 2020 and its R package.
+- The documentation of [`rentrez`](https://cran.r-project.org/package=rentrez) and [`europepmc`](https://cran.r-project.org/package=europepmc).

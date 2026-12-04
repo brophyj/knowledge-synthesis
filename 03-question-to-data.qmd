@@ -1,0 +1,788 @@
+# From Question to Data {#sec-data}
+
+```{r}
+#| label: setup-ch03
+#| include: false
+source("_common.R")
+suppressPackageStartupMessages({
+  library(metafor)
+  library(survival)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- turn a PICO question into operational inclusion and exclusion criteria that two reviewers will apply in the same way;
+- explain how the type of review question (effectiveness, aetiology, diagnosis, prognosis) determines the eligible designs, the data to extract and the risk-of-bias tool;
+- explain why target trial emulation succeeds or fails depending on how time zero is aligned, and recognise immortal time bias in a published study;
+- design a data extraction form, organise dual extraction, and anticipate the common extraction errors;
+- compute the effect measures a meta-analysis needs from what a paper actually reports, including back-calculating missing standard deviations;
+- link multiple reports to a single study, use the trial register to audit outcome reporting, and validate an extraction sheet in R before analysis.
+
+**R packages:** `rentrez`, `dplyr`, `ggplot2`, `survival`, `epiR`, `metafor`, `brms` (optional).
+:::
+
+Chapters 1 and 2 explained why evidence must be synthesised and how to find it. This chapter closes the gap between the question and the numbers that enter the analysis. Two steps of a systematic review sit in that gap: defining which studies are eligible, and extracting data from those that are. They are where most methodological errors are made in practice. Inclusion criteria that do not match the estimand admit the wrong studies; extraction errors put the wrong numbers into the analysis; missing outcome data bias the pooled estimate; and inconsistent extraction between reviewers adds noise.
+
+::: {.callout-important}
+## Garbage in, garbage out
+Errors at this stage are very hard to detect later. A forest plot built on mis-extracted numbers looks exactly like one built on correct numbers.
+:::
+
+## From question to eligibility criteria {#sec-data-criteria}
+
+### A worked example: which records belong? {#sec-data-glp1}
+
+Suppose the question is: *do glucagon-like peptide-1 receptor agonists (GLP-1 RAs) reduce myocardial infarction and major adverse cardiovascular events (MACE) in adults with type 2 diabetes or cardiometabolic risk, compared with placebo?* Using the approach of @sec-search-rentrez, the PubMed query combines a drug concept, an outcome concept and a design filter. As in @sec-search-r, the search was run once and its result saved, with the date, so the numbers below do not change each time the book is rebuilt; delete the saved file to rerun it.
+
+```{r}
+#| label: glp1-search
+query <- '("glucagon-like peptide-1 receptor agonists"[MeSH Terms]
+  OR liraglutide[Title/Abstract] OR semaglutide[Title/Abstract]
+  OR dulaglutide[Title/Abstract] OR exenatide[Title/Abstract]
+  OR lixisenatide[Title/Abstract] OR efpeglenatide[Title/Abstract])
+  AND ("myocardial infarction"[MeSH Terms]
+       OR "cardiovascular diseases"[MeSH Terms])
+  AND "randomized controlled trial"[Publication Type]
+  AND "humans"[MeSH Terms]'
+
+glp1_file <- "data/glp1_mace_search.rds"
+if (!file.exists(glp1_file)) {
+  hits <- rentrez::entrez_search(db = "pubmed", term = query, retmax = 10)
+  summ <- rentrez::entrez_summary(db = "pubmed", id = hits$ids)
+  saveRDS(list(
+    date  = Sys.Date(),
+    query = query,
+    count = hits$count,
+    first_page = data.frame(
+      PMID  = hits$ids,
+      Year  = vapply(summ, function(x) substr(x$pubdate, 1, 4), ""),
+      Title = vapply(summ, function(x) x$title, ""))),
+    glp1_file)
+}
+glp1 <- readRDS(glp1_file)
+```
+
+On `r format(glp1$date, "%d %B %Y")` the query returned `r glp1$count` records and on November 30 2026, 256 records. `entrez_search()` returns only a count and a list of PubMed identifiers; `entrez_summary()` turns the identifiers into readable records (@tbl-glp1-first).
+
+```{r}
+#| label: tbl-glp1-first
+#| tbl-cap: "The first page of results, unedited."
+glp1$first_page |>
+  mutate(Title = substr(Title, 1, 90)) |>
+  kable()
+```
+
+The first page is typical: mixed relevance, nothing annotated. Somewhere among the records are the trials that matter, and several of them raise exactly the judgements that eligibility criteria must settle *before* screening begins (@tbl-glp1-ambiguous).
+
+@tbl-glp1-ambiguous is not the output of an algorithm. The six trials are the large cardiovascular outcome trials of GLP-1 RAs, chosen by hand because they illustrate the eligibility decisions a reviewer faces. Hand selection is not reproducible by itself, so the table records each trial's PubMed identifier (PMID), and the code checks that the saved query actually retrieves every one of them. Combining the query with the PMIDs (`AND (27295427[pmid] OR ...)`) asks PubMed a single question: which of these records does my search find? This is also a standard check of a search strategy's sensitivity: a search that misses known key trials needs to be revised before screening begins.
+
+```{r}
+#| label: tbl-glp1-ambiguous
+#| tbl-cap: "Records from the GLP-1 RA search that test the eligibility criteria. The last column shows whether the saved query retrieves the trial's main report."
+landmark <- tibble::tribble(
+  ~Trial,                               ~PMID,      ~Drug,              ~Population,                              ~Issue,
+  "LEADER [@marso2016leader]",          "27295427", "Liraglutide",      "Type 2 diabetes, high CV risk",          "Dedicated outcome trial: clearly eligible",
+  "SUSTAIN-6 [@marso2016sustain6]",     "27633186", "Semaglutide",      "Type 2 diabetes",                        "Clearly eligible",
+  "EXSCEL [@holman2017exscel]",         "28910237", "Exenatide",        "Type 2 diabetes",                        "Clearly eligible",
+  "REWIND [@gerstein2019rewind]",       "31189511", "Dulaglutide",      "Type 2 diabetes, broader CV risk",       "Lower-risk population: does it change the estimand?",
+  "PIONEER 6 [@husain2019pioneer6]",    "31185157", "Oral semaglutide", "Type 2 diabetes",                        "Designed to show cardiovascular *safety* (non-inferiority), not benefit",
+  "SELECT [@lincoff2023select]",        "37952131", "Semaglutide",      "Overweight or obesity, **no diabetes**", "Does a population without diabetes fit the question?")
+
+# Which of the landmark trials does the saved query retrieve? (one request, saved)
+check_file <- "data/glp1_landmark_check.rds"
+if (!file.exists(check_file)) {
+  check_query <- paste0("(", glp1$query, ") AND (",
+                        paste0(landmark$PMID, "[pmid]", collapse = " OR "), ")")
+  found <- rentrez::entrez_search(db = "pubmed", term = check_query, retmax = 20)
+  saveRDS(list(date = Sys.Date(), ids = found$ids), check_file)
+}
+check <- readRDS(check_file)
+
+landmark |>
+  mutate(PMID = sprintf("[%s](https://pubmed.ncbi.nlm.nih.gov/%s/)", PMID, PMID),
+         Retrieved = ifelse(landmark$PMID %in% check$ids, "Yes", "**No**")) |>
+  kable(col.names = c("Trial", "PMID", "Drug", "Population",
+                      "Why it is hard to classify", "Retrieved?"))
+```
+
+The search also retrieves many *secondary reports* of these trials (biomarker, renal and subgroup papers). These are the hardest records of all: they are not new studies but further reports of the same participants (@sec-data-reports).
+
+The question as worded ("type 2 diabetes *or* cardiometabolic risk") arguably admits SELECT; a criterion of "adults with type 2 diabetes" excludes it. Neither choice is wrong, but it must be made in the protocol, not after seeing that SELECT reported a favourable result.
+
+### Operational criteria {#sec-data-operational}
+
+PICO is a framework for thinking; inclusion criteria are its operational expression, specific enough that two reviewers working independently reach the same decision on the same record [@mckenzie_ch3]. @tbl-pico-operational contrasts vague and operational versions for a review of SGLT2 inhibitors in heart failure.
+
+| Element | Vague | Operational |
+|---|---|---|
+| Population | Adults with heart disease | Adults aged 18 years or more with physician-diagnosed heart failure and ejection fraction below 40% |
+| Intervention | SGLT2 inhibitor | Any licensed SGLT2 inhibitor at an approved dose for at least 12 weeks |
+| Comparator | Placebo or usual care | Placebo, or standard care without an SGLT2 inhibitor |
+| Outcome | Heart failure outcomes | Composite of cardiovascular death or hospitalisation for heart failure; all-cause death; KCCQ score |
+| Time | Not stated | Outcomes assessed at 12 months or later |
+
+: From PICO to operational criteria. {#tbl-pico-operational .striped}
+
+The vague versions fail in predictable ways. "Heart disease" mixes myocardial infarction, heart failure and arrhythmia, which cannot sensibly be pooled. "Beta-blockers" includes drugs that are not interchangeable. "Mortality" could mean all-cause or cardiovascular, in hospital or at five years. "Long-term" is not a criterion at all. Each ambiguity is a researcher degree of freedom, and each one resolved after seeing the data inflates the chance of a false-positive conclusion [@simmons2011].
+
+### Time, and intercurrent events {#sec-data-time}
+
+Time is not a footnote to PICO; it is part of what makes the estimand estimable (@sec-intro-estimand). A pre-specified time does two jobs. It says *when* an outcome counts, so "outcomes at 12 months or later" is a criterion, not a preference. And it fixes *when the clock starts* relative to eligibility and treatment assignment; misalign these and immortal time bias follows (@sec-data-tte).
+
+Time alone does not complete the estimand. It also needs a pre-specified strategy for **intercurrent events**: participants who stop treatment, switch, or need rescue medication before follow-up ends [@kahan2024estimands]. An intention-to-treat analysis, which analyses everyone as randomised, corresponds to the *treatment-policy* strategy. A per-protocol analysis, restricted to adherent participants, roughly targets a *hypothetical* strategy: what would have happened had everyone adhered? Applied to the same trial, the two answer different questions. A review that takes the intention-to-treat result from one trial and the per-protocol result from another pools two estimands as if they were one, which is why the choice belongs in the protocol and is checked at extraction (@sec-data-errors).
+
+### Types of review question {#sec-data-types}
+
+The type of question determines the eligible designs, the effect measure, the main threats to validity and the risk-of-bias tool (@tbl-question-types).
+
+| Question type | Example | Designs | Effect measures | Risk-of-bias tool |
+|---|---|---|---|---|
+| Effectiveness | Do SGLT2 inhibitors reduce cardiovascular death in heart failure? | Randomised trials; observational studies under pre-specified conditions | RR, OR, HR, RD | [RoB 2](https://methods.cochrane.org/bias/resources/rob-2-revised-cochrane-risk-bias-tool-randomized-trials) (@sec-bias-rob2, @sec-certainty-emperor); [ROBINS-I](https://methods.cochrane.org/bias/risk-bias-non-randomized-studies-interventions) (@sec-bias-robins, @sec-appraise-nrs-tools) |
+| Aetiology | Is exposure E associated with outcome O? | Cohort, case–control | RR, OR, HR | [ROBINS-E](https://www.riskofbias.info) (@sec-appraise-nrs-tools) |
+| Diagnostic accuracy | How well does test T identify condition C? | Cross-sectional comparison with a reference standard | Sensitivity, specificity, likelihood ratios | [QUADAS-3](https://www.bristol.ac.uk/population-health-sciences/projects/quadas/quadas-3/) (@sec-dta-quadas) |
+| Prognosis | What happens to patients with condition C, and can we predict it? | Prospective cohort | Absolute risk, discrimination, calibration | [PROBAST](https://www.probast.org) (models; @sec-dta-prediction), [QUIPS](https://pubmed.ncbi.nlm.nih.gov/23420236/) (factors) |
+
+: Types of review question. {#tbl-question-types .striped}
+
+For aetiology the exposure often cannot be randomised (smoking, genes, poverty), so confounding and selection bias are the main threats. Diagnostic questions replace PICO with population, index test, reference standard and target condition. Prognostic questions add setting and time (PICOTS).
+
+#### Diagnostic accuracy: QUADAS-3 {.unnumbered}
+
+[QUADAS-3](https://www.bristol.ac.uk/population-health-sciences/projects/quadas/quadas-3/) [@whiting2026quadas3; @davenport2026quadas3ee] replaced QUADAS-2 in 2026. It assesses risk of bias in four domains: **participants** (was recruitment free of selection bias?), **index test** (was it conducted and interpreted blind to the reference result, with a pre-specified threshold?), **target condition** (formerly "reference standard": does it correctly classify who has the condition?) and **analysis** (formerly "flow and timing": were all participants accounted for, and indeterminate or missing results handled appropriately?). Applicability to the review question is judged for the first three domains.
+
+Three changes matter most. Reviewers first define the *ideal test accuracy trial* for their question and judge real studies against it. Judgements are made for each accuracy *estimate*, not each study, since one paper may report accuracy in several subgroups. And signalling questions are answered on a five-point scale (yes, probably yes, probably no, no, no information) rather than yes, no or unclear.
+
+#### Prognostic models: PROBAST {.unnumbered}
+
+[PROBAST](https://www.probast.org) assesses studies that develop, validate or update multivariable prediction models [@wolff2019probast; @moons2019probast]. It was updated in 2025 as PROBAST+AI, which covers models built with regression or machine-learning methods; the domains described here carry over. Its 20 signalling questions, phrased so that "yes" indicates absence of bias, fall into four domains: **participants** (appropriate data source and inclusions), **predictors** (defined and assessed the same way for everyone, without knowledge of the outcome, and available when the model would be used), **outcome** (pre-specified, determined the same way for everyone and blind to predictors, with an appropriate interval) and **analysis** (enough events per candidate predictor, no univariable pre-selection, appropriate handling of missing data, censoring and competing risks, and correction for overfitting). A study is at low risk of bias only if all four domains are at low risk; a model developed without any external validation is usually rated high risk, unless the development sample was very large and internally validated.
+
+### Principles for inclusion and exclusion criteria {#sec-data-principles}
+
+Whatever the question type, the criteria are written into the protocol before a single record is screened.
+
+**Inclusion criteria** should be pre-specified in the registered protocol; derived from the estimand, so that each criterion maps to a component of P, I, C, O or T; no more restrictive than the question requires, since each one reduces generalisability; explicit about partial information (what if a trial reports outcomes at 6 and 24 months but not 12?); and applied to studies, not reports.
+
+**Exclusion criteria** should be justified by the estimand rather than by convenience, kept to a minimum, and explicit about studies that partly meet the criteria. Legitimate exclusions include non-human studies and studies whose outcome data cannot be obtained even after contacting the authors. Illegitimate exclusions include studies with unwelcome results, studies in languages the reviewers do not read (use translation), and older studies, unless the intervention did not exist.
+
+### Which studies can be pooled? {#sec-data-grouping}
+
+Not every included study should be pooled with every other. The *Cochrane Handbook* asks reviewers to pre-specify how studies will be grouped for synthesis [@mckenzie_ch3]. In practice, "can these be pooled?" means "do these studies share the same estimand?": the same operationally defined P, I, C and O, *and* a compatible T. Pooling is reasonable when populations are clinically similar, the effect measure is the same (or transformable to the same scale), and outcome definitions and timing are compatible.
+
+Studies should be analysed separately when interventions differ in mechanism, populations differ fundamentally (children and adults, say), outcome definitions are incompatible, or designs are too heterogeneous. A structured narrative synthesis is then the right output.
+
+::: {.callout-warning}
+## Computable is not meaningful
+Any set of numbers can be averaged. The question is whether the pooled estimate answers a clinically meaningful question. By creating a false display of certainty, a forest plot that should not exist is worse than no forest plot.
+:::
+
+## When eligible studies are observational {#sec-data-observational}
+
+Effectiveness reviews increasingly include observational studies, especially when trials are few or of short duration. Two recent studies show why their eligibility, and their design, must be scrutinised rather than assumed.
+
+### The promise of target trial emulation {#sec-data-tte}
+
+Target trial emulation (TTE) asks investigators to specify the randomised trial they would ideally run (eligibility, treatment strategies, assignment, time zero, outcomes, analysis) and then emulate it as closely as possible with observational data [@hernan2016target]. It is now widely cited in cardiology, oncology and pharmacoepidemiology as a remedy for confounding and immortal time bias.
+
+The key feature of a randomised trial that an emulation must copy is that **eligibility, treatment assignment and the start of follow-up (time zero) coincide**. When they do not, bias follows even if every other step is done well. @fig-emulation-failures, adapted from @hernan2016specifying, catalogues the ways alignment can fail.
+
+![Failure modes when eligibility (E), treatment assignment (A) and time zero (T0) are not aligned. In panels 1 and 2, assignment is resolved before time zero: selection bias without immortal time. In panel 3, time zero precedes both eligibility and assignment: selection bias with immortal time, since no one can die before completing eligibility. In panels 4 and 5, time zero coincides with eligibility but assignment is confirmed later: classic immortal time bias, in which deaths during the immortal window are either excluded (selection) or counted as unexposed (misclassification). Adapted from @hernan2016specifying.](images/ch03/fig1_emulation_failures.png){#fig-emulation-failures width="95%" fig-alt="Five timelines showing different orderings of eligibility, assignment and time zero, each leading to selection bias, immortal time bias or misclassification."}
+
+### Example: GLP-1 RAs and breast cancer survival {#sec-data-glp1-bc}
+
+A 2026 cohort study in a high-impact journal used a US electronic health record network to compare women with breast cancer who did or did not use GLP-1 RAs [@tatum2026]. Of more than 840 000 eligible patients, propensity-score-matched cohorts were formed among women with obesity (GLP-1 RAs users versus non-users) and with type 2 diabetes (GLP-1 RAs versus insulin or metformin, or SGLT2 inhibitors). The reported GLP-1 RAs hazard ratios for 10-year all-cause mortality were 0.35 (95% CI 0.21 to 0.58) in the obesity cohort and 0.09 (0.06 to 0.15) against insulin or metformin, a 91% reduction in the risk of death in the diabetic cohort.
+
+::: {.callout-warning}
+## The need for critical review
+When a result appears too good, or too large, to be true, **it probably isn't true**
+:::
+
+The design explains the size of these effects. Exposure was defined as at least two prescriptions, but follow-up started at diagnosis. A woman could only be classified as exposed if she survived long enough to fill a second prescription; deaths before that point counted against the unexposed group. This is the arrangement of panels 4 and 5 in @fig-emulation-failures.
+
+How large can the resulting bias be? A simulation answers the question directly. We generate breast cancer patients whose survival is **completely unaffected** by the drug (true HR = 1). A fraction of them start a GLP-1 RA at some point after diagnosis and fill a second prescription one to three months later. We then analyse the same data three ways:
+
+1. **As in the paper**: exposure fixed at baseline ("ever had two prescriptions"), clock starting at diagnosis.
+2. **Landmark analysis**: patients who died before 6 months are excluded and the clock restarts there, but exposure is still defined by any later second prescription. This was the paper's sensitivity analysis.
+3. **Time zero aligned**: exposure is time-varying, so each patient contributes unexposed person-time until her second prescription and exposed person-time afterwards.
+
+```{r}
+#| label: itb-function
+# One simulated cohort, analysed three ways. The drug has NO effect on survival.
+simulate_itb <- function(n = 5000,           # patients per cohort
+                         median_start = 18,  # median months from diagnosis to 1st Rx
+                         p_user = 0.3,       # proportion who ever start the drug
+                         median_surv = 60,   # median survival, months
+                         max_fu = 120,       # administrative censoring, months
+                         lm_time = 6) {      # landmark, months
+  t_death <- rexp(n, log(2) / median_surv)
+  user    <- runif(n) < p_user
+  t_rx1   <- ifelse(user, rexp(n, log(2) / median_start), Inf)
+  t_rx2   <- t_rx1 + runif(n, 1, 3)          # 2nd prescription 1-3 months later
+  time    <- pmin(t_death, max_fu)
+  status  <- as.integer(t_death <= max_fu)
+  exposed <- t_rx2 < time                    # survived to fill a 2nd prescription
+  d <- data.frame(id = seq_len(n), time, status, exposed, t_rx2)
+
+  # 1. Paper's design: exposure fixed at baseline, clock starts at diagnosis
+  hr_naive <- exp(coef(coxph(Surv(time, status) ~ exposed, data = d)))
+
+  # 2. Landmark: exclude deaths before lm_time, restart the clock there
+  dl <- subset(d, time > lm_time)
+  hr_lm <- exp(coef(coxph(Surv(time - lm_time, status) ~ exposed, data = dl)))
+
+  # 3. Aligned: unexposed until the 2nd prescription, exposed afterwards
+  pre  <- data.frame(id = d$id, start = 0, stop = pmin(d$time, d$t_rx2),
+                     event = ifelse(d$exposed, 0L, d$status), x = 0L)
+  de   <- subset(d, exposed)
+  post <- data.frame(id = de$id, start = de$t_rx2, stop = de$time,
+                     event = de$status, x = 1L)
+  hr_tv <- exp(coef(coxph(Surv(start, stop, event) ~ x,
+                          data = rbind(pre, post), timefix = FALSE)))
+
+  c(paper = unname(hr_naive), landmark = unname(hr_lm),
+    aligned = unname(hr_tv))
+}
+```
+
+We repeat the simulation 200 times for each of three scenarios in which patients start the drug, on average, 6, 18 or 36 months after diagnosis.
+
+```{r}
+#| label: itb-run
+library(survival)
+set.seed(2026)
+scenarios <- c(6, 18, 36)
+itb <- do.call(rbind, lapply(scenarios, function(m) {
+  r <- t(replicate(200, simulate_itb(median_start = m)))
+  data.frame(delay = m, r)
+}))
+
+itb_summary <- itb |>
+  group_by(delay) |>
+  summarise(across(c(paper, landmark, aligned), median))
+kable(itb_summary, digits = 2,
+      col.names = c("Median delay from diagnosis to 1st Rx (months)",
+                    "As in the paper", "Landmark", "Time zero aligned"))
+```
+
+```{r}
+#| label: fig-itb
+#| fig-cap: "Hazard ratios from 200 simulated cohorts per scenario in which the drug has no effect (true HR = 1, dashed line). The longer patients wait before starting treatment, the more immortal time is credited to the exposed group."
+#| fig-width: 8
+#| fig-height: 5
+itb |>
+  tidyr::pivot_longer(c(paper, landmark, aligned),
+                      names_to = "analysis", values_to = "hr") |>
+  mutate(analysis = factor(analysis, c("paper", "landmark", "aligned"),
+                           c("As in the paper", "Landmark", "Time zero aligned")),
+         delay = factor(paste("Median delay", delay, "months"),
+                        levels = paste("Median delay", scenarios, "months"))) |>
+  ggplot(aes(x = hr, fill = analysis)) +
+  geom_density(alpha = 0.6, colour = NA) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  facet_wrap(~ delay, ncol = 1) +
+  scale_fill_manual(values = c("firebrick", "darkorange", "steelblue")) +
+  labs(x = "Estimated hazard ratio", y = NULL, fill = NULL) +
+  theme(legend.position = "bottom", axis.text.y = element_blank())
+```
+
+With a drug that does nothing, the paper's design produces median hazard ratios of `r sprintf("%.2f", itb_summary$paper[1])`, `r sprintf("%.2f", itb_summary$paper[2])` and `r sprintf("%.2f", itb_summary$paper[3])` as the delay to treatment lengthens. The landmark analysis reduces the bias only slightly, because immortal time after the landmark is still credited to the exposed group. Only the time-aligned analysis recovers the truth. The simulated bias is smaller than the published effects, but the simulation is deliberately simple: it ignores confounding by indication, and the real comparison against insulin or metformin adds differences in disease severity.
+
+The paper also contained an unrecognised clue. Against SGLT2 inhibitors, GLP-1 RAs showed no difference (HR 0.97, 0.82 to 1.14). Both groups had to survive long enough to fill two prescriptions, so immortal time was roughly symmetrical and cancelled out. Attenuation towards the null when the comparator shares the same bias is exactly what immortal time bias predicts.
+
+### Example: GLP-1 RAs and obesity-associated cancers {#sec-data-glp1-oac}
+
+A second 2026 study, in an oncology journal of even higher impact, explicitly described itself as a target trial emulation [@hsu2026]. In a database of 113 million US patients it matched about 81 000 adults with obesity, but without diabetes, who were prescribed a GLP-1 RA to the same number who received diet or exercise counselling, and reported a hazard ratio for 13 obesity-associated cancers of 0.59 (0.53 to 0.67) over a median follow-up of only two years.
+
+Again the exposure was confirmed by a prescription after the index date. And again the results contained a clue. The hazard ratio was about 0.8 for semaglutide but about 0.3 for tirzepatide, a 70% reduction in cancer incidence within two years. A biological explanation for so large and so fast an effect is implausible. A design explanation is not. The size of immortal time bias depends less on the absolute length of the immortal period than on its share of the total follow-up. Tirzepatide reached the market in 2022, years after semaglutide, so its users had much shorter follow-up. The interval between the index date and the confirming prescription, during which an exposed patient cannot have an event that counts against her, therefore made up a much larger fraction of tirzepatide users' person-time than of semaglutide users'. The newer the drug, the larger the immortal fraction and the more implausibly protective the drug appears.
+The simulation function of @sec-data-glp1-bc can test this explanation. We hold the prescribing pattern fixed (first prescription a median of 6 months after the index date, second one to three months later) and let the outcome be rare, as cancer incidence is, so that the only thing that differs between scenarios is the length of follow-up: 2 years, as for a recently launched drug such as tirzepatide, 4 years, or 8 years, as for an established drug. The drug again has no effect. For each scenario we also compute the share of the exposed group's person-time that is immortal, from the index date to the second prescription.
+
+```{r}
+#| label: itb-followup
+# Share of exposed person-time that is immortal (index date to 2nd prescription)
+immortal_share <- function(max_fu, median_start = 6, median_surv = 240, n = 1e5) {
+  t_death <- rexp(n, log(2) / median_surv)
+  t_rx2   <- rexp(n, log(2) / median_start) + runif(n, 1, 3)
+  time    <- pmin(t_death, max_fu)
+  exposed <- t_rx2 < time
+  sum(t_rx2[exposed]) / sum(time[exposed])
+}
+
+set.seed(2027)
+fu_scenarios <- c(24, 48, 96)           # months of follow-up
+itb_fu <- do.call(rbind, lapply(fu_scenarios, function(fu) {
+  r <- t(replicate(200, simulate_itb(median_start = 6, median_surv = 240,
+                                     max_fu = fu)))
+  data.frame(max_fu = fu, immortal = immortal_share(fu), r)
+}))
+
+itb_fu_summary <- itb_fu |>
+  group_by(max_fu) |>
+  summarise(immortal = 100 * first(immortal),
+            across(c(paper, aligned), median))
+kable(itb_fu_summary, digits = c(0, 0, 2, 2),
+      col.names = c("Follow-up (months)", "Immortal share of exposed person-time (%)",
+                    "HR as in the paper", "HR time zero aligned"))
+```
+
+With identical prescribing, a drug that does nothing appears to reduce the hazard by `r round(100 * (1 - itb_fu_summary$paper[1]))`% when follow-up is 2 years, but by only `r round(100 * (1 - itb_fu_summary$paper[3]))`% when it is 8 years, because the immortal period makes up `r round(itb_fu_summary$immortal[1])`% of the exposed person-time in the first case and `r round(itb_fu_summary$immortal[3])`% in the second. The time-aligned analysis is unbiased whatever the follow-up. A newer drug with short follow-up is therefore expected to look more protective than an older one, from the design alone.
+
+### TTE is a framework, not a credential {#sec-data-tte-credential}
+
+Properly implemented, target trial emulation increases transparency and eliminates self-inflicted biases such as immortal time. But citing the framework is not the same as implementing it. Even when it is implemented correctly, TTE does not guarantee the right model, high-quality data or the absence of residual confounding, and it does not justify the choice of estimand. Risk-of-bias tools have caught up with this problem: version 2 of ROBINS-I, released in 2025, now explicitly addresses bias due to immortal time, which the 2016 version did not [@robinsi_v2] (@sec-bias-robins).
+
+::: {.callout-warning}
+## Two over-corrections to avoid
+A blanket "Observational studies are unreliable" is too pessimistic while "well-done causal inference from observational data approximates a trial" represents the other extrmeme and likely too optimistic. Causal inference remains an exercise in critical judgement, not the assured output of a design label. For a systematic reviewer, this means that a study's claim to be a target trial emulation is a reason to check the alignment of eligibility, assignment and time zero, not a reason to skip the check.
+:::
+
+## Randomised trials can mislead too {#sec-data-rct}
+
+Randomisation protects against confounding, not against misinterpretation. The INCEPTION trial randomised 134 patients with refractory out-of-hospital cardiac arrest to extracorporeal or conventional cardiopulmonary resuscitation (CPR) [@suverein2023]. At 30 days, 14 of 70 patients in the extracorporeal group (20%) and 10 of 62 in the conventional group (16%) had a favourable neurological outcome (OR 1.4, 95% CI 0.5 to 3.5; *P* = 0.52). The authors concluded that the two strategies had similar effects.
+
+That conclusion confuses absence of evidence with evidence of absence (@sec-intro-quant). A Bayesian reanalysis makes the point concrete. With independent, flat Beta(1, 1) priors on the probability of a good outcome in each arm, thereby letting the observed data dominate, the posterior for each arm is also a beta distribution, so the posterior of the odds ratio can be simulated exactly in a few lines of code.
+
+```{r}
+#| label: inception-bayes
+set.seed(123)
+n_draws <- 200000
+p_conv  <- rbeta(n_draws, 1 + 10, 1 + 62 - 10)   # conventional CPR: 10/62
+p_ecpr  <- rbeta(n_draws, 1 + 14, 1 + 70 - 14)   # extracorporeal CPR: 14/70
+or_post <- (p_ecpr / (1 - p_ecpr)) / (p_conv / (1 - p_conv))
+
+inception <- c(
+  median    = median(or_post),
+  lower95   = unname(quantile(or_post, 0.025)),
+  upper95   = unname(quantile(or_post, 0.975)),
+  p_benefit = mean(or_post > 1),                     # any benefit
+  p_clin    = mean(or_post > 1.1),                   # clinically meaningful benefit
+  p_equiv   = mean(or_post > 0.9 & or_post < 1.1))   # practical equivalence
+round(inception, 2)
+```
+
+```{r}
+#| label: fig-inception
+#| fig-cap: "Posterior distribution of the odds ratio for a favourable outcome with extracorporeal versus conventional CPR in the INCEPTION trial (flat priors). The vertical lines bound a range of practical equivalence (0.9 to 1.1); the shaded areas show the probability of meaningful harm (pink) and meaningful benefit (teal)."
+#| fig-width: 7
+#| fig-height: 4
+dens <- density(or_post, from = 0, to = 6, n = 2048)
+dd   <- data.frame(x = dens$x, y = dens$y)
+ggplot(dd, aes(x, y)) +
+  geom_area(data = subset(dd, x <= 0.9), fill = "#f4a6b0") +
+  geom_area(data = subset(dd, x >= 1.1), fill = "#3fbfbf") +
+  geom_line(colour = "grey20") +
+  geom_vline(xintercept = c(0.9, 1.1)) +
+  coord_cartesian(xlim = c(0, 5)) +
+  labs(x = "Odds ratio of a successful outcome (extracorporeal vs conventional CPR)",
+       y = "Density")
+```
+
+The posterior median odds ratio is `r sprintf("%.2f", inception["median"])` (95% credible interval `r sprintf("%.2f", inception["lower95"])` to `r sprintf("%.2f", inception["upper95"])`). The probability that extracorporeal CPR improves outcomes is `r round(100 * inception["p_benefit"])`%, and the probability of a clinically meaningful benefit (OR above 1.1) is `r round(100 * inception["p_clin"])`%, whereas the probability that the two strategies are practically equivalent is only `r round(100 * inception["p_equiv"])`%. The data do not show "similar effects"; they show that the trial was too small to tell.
+
+The same model can be fitted with `brms`, the interface to Stan used for Bayesian models throughout this book; Bayesian methods are developed fully in @sec-bayes-ma. With an identity link and no intercept, each coefficient is the probability of a good outcome in one arm, and the posterior draws reproduce the beta distributions above.
+
+```{r}
+#| label: inception-brms
+#| eval: false
+library(brms)
+d_inc <- data.frame(arm = factor(c("conventional", "extracorporeal")),
+                    y = c(10, 14), n = c(62, 70))
+fit_inc <- brm(y | trials(n) ~ 0 + arm, data = d_inc,
+               family = binomial(link = "identity"),
+               prior  = prior(beta(1, 1), class = b, lb = 0, ub = 1),
+               seed = 123, refresh = 0)
+draws <- as_draws_df(fit_inc)
+p_c <- draws$b_armconventional; p_e <- draws$b_armextracorporeal
+quantile((p_e / (1 - p_e)) / (p_c / (1 - p_c)), c(0.025, 0.5, 0.975))
+```
+
+For a systematic reviewer the lesson is practical: extract the numbers, not the authors' verbal conclusion. "No difference" in an abstract may describe a trial that is entirely compatible with an important benefit.
+
+## Data extraction {#sec-data-extraction}
+
+### What to extract, and who extracts it {#sec-data-what}
+
+Data extraction transfers information from the included studies into a structured form that allows synthesis [@li_ch5]. Four groups of items are extracted:
+
+- **study characteristics**: design, setting, country, dates, funding source and conflicts of interest;
+- **participants**: numbers randomised or enrolled, age, sex, disease severity, baseline risk;
+- **interventions**: drug, dose, duration, route, co-interventions, and the comparator;
+- **outcomes**: definition, timing, scale, and the data needed for the effect estimate and its precision (events and totals; means, SDs and numbers; or an estimate with its confidence interval).
+
+Two reviewers extract independently and then reconcile. This is a methodological requirement, not a courtesy: transcription errors are common even among careful reviewers, ambiguous data are read differently by different people, and unconscious selective extraction is a form of bias. Disagreements are resolved by discussion, by returning to the paper and, if necessary, by a third reviewer. Report agreement for extraction as well as for screening (@sec-search-kappa).
+
+### Designing the extraction form {#sec-data-form}
+
+The form is designed during the protocol stage, before the data are seen. It has one row per study (or per study and outcome); categorical items are pre-coded rather than left as free text; a notes field records ambiguities instead of resolving them silently. Pilot the form on three to five studies, revise it where reviewers disagree, and keep it under version control so that any later change is documented.
+
+Purpose-built tools include [Covidence](https://covidence.org), which integrates screening and extraction. REDCap or a spreadsheet will do for a small review, with care. Whatever the tool, export the raw extraction data and keep them with the analysis: they are part of the reproducible record.
+
+In R, an extraction form is naturally a **schema** defined once in the protocol and joined to a **record** for each study. Adding a study means adding a record; the schema and the code that displays it never change.
+
+```{r}
+#| label: extraction-schema
+# Fixed once, in the protocol
+schema <- tribble(
+  ~key,             ~Field,               ~Type,
+  "study_id",       "Study ID",           "Text",
+  "first_author",   "First author",       "Text",
+  "year",           "Year",               "Integer",
+  "design",         "Design",             "Categorical (RCT / cohort / ...)",
+  "n_rand",         "N randomised",       "Integer",
+  "mean_age",       "Mean age (SD)",      "Text",
+  "pct_female",     "% female",           "Numeric",
+  "intervention",   "Intervention",       "Text",
+  "dose_duration",  "Dose / duration",    "Text",
+  "comparator",     "Comparator",         "Text",
+  "outcome",        "Primary outcome",    "Text",
+  "followup_mo",    "Follow-up (months)", "Numeric",
+  "events_I",       "Events, intervention", "Integer",
+  "n_I",            "Total, intervention",  "Integer",
+  "events_C",       "Events, control",      "Integer",
+  "n_C",            "Total, control",       "Integer",
+  "effect",         "Reported estimate",  "Numeric",
+  "ci_lo",          "95% CI lower",       "Numeric",
+  "ci_hi",          "95% CI upper",       "Numeric",
+  "effect_measure", "Effect measure",     "Categorical (RR / OR / HR / RD)",
+  "analysis_pop",   "Analysis population","Categorical (ITT / mITT / PP)",
+  "registration",   "Registration",       "Text",
+  "funding",        "Funding",            "Text",
+  "notes",          "Notes / queries",    "Free text"
+)
+
+# One study, as a reviewer would fill it in
+emperor_r <- list(
+  study_id = "EMPEROR-Reduced", first_author = "Packer", year = 2020,
+  design = "RCT", n_rand = 3730, mean_age = "66.9 (10.8)", pct_female = 24,
+  intervention = "Empagliflozin", dose_duration = "10 mg daily",
+  comparator = "Placebo", outcome = "CV death or HF hospitalisation",
+  followup_mo = 16, events_I = 361, n_I = 1863, events_C = 462, n_C = 1867,
+  effect = 0.75, ci_lo = 0.65, ci_hi = 0.86, effect_measure = "HR",
+  analysis_pop = "ITT", registration = "NCT03057977",
+  funding = "Boehringer Ingelheim; Eli Lilly", notes = "")
+```
+
+@tbl-extraction shows the result for EMPEROR-Reduced [@packer2020emperor].
+
+```{r}
+#| label: tbl-extraction
+#| tbl-cap: "A minimal extraction form, filled in for one trial."
+schema |>
+  mutate(Value = vapply(key, function(k) as.character(emperor_r[[k]]), "")) |>
+  select(Field, Type, Value) |>
+  kable()
+```
+
+### Common extraction errors {#sec-data-errors}
+
+**Numerical errors** include extracting an odds ratio when the paper reports a risk ratio; transcription errors (0.75 recorded as 0.57, which is more common than you think); swapping the bounds of a confidence interval; entering intervention data in the comparator columns; reading a value from a figure when the table gives it exactly; and mixing intention-to-treat and per-protocol results, which, as @sec-data-time explained, are different estimands.
+
+**Conceptual errors** include taking adjusted estimates from some studies and unadjusted from others without a pre-specified rule; treating imputed data as observed; extracting one component (cardiovascular death) when the outcome was a composite (cardiovascular death *or* hospitalisation for heart failure); choosing, among many reported outcomes, the most significant one; and failing to notice that the published primary outcome differs from the registered one (@sec-data-switching).
+
+::: {.callout-important}
+## Invisible in the forest plot
+None of these errors is visible in the final meta-analysis. They are found only by returning to the source, which is why extraction is duplicated and the sheet is validated before analysis (@sec-data-validate).
+:::
+
+### Missing and ambiguous data {#sec-data-missing}
+
+Missing data at extraction are the rule, not the exception. Standard deviations, unadjusted estimates, subgroup results, specific adverse event counts and even the duration of follow-up are often missing. Pre-specify how missing data will be handled; do not decide case by case during extraction.
+
+First check the supplementary material, the trial register, the published protocol and other reports of the same trial. Then contact the authors, especially of recent trials, and document the attempt whatever the response. Some statistics can be recovered from others (@sec-data-continuous). Finally, run sensitivity analyses with and without studies that lacked key data; if the conclusions change, the missing data matter. Approaches to missing data are developed further in @sec-missing.
+
+## Effect measures: what to extract {#sec-data-effects}
+
+### Binary outcomes {#sec-data-binary}
+
+The effect measure is part of the estimand and must be pre-specified [@higgins_ch6]. For binary outcomes the main options are summarised in @tbl-binary-measures; they are developed fully in @sec-effects.
+
+| Measure | Definition | Properties |
+|---|---|---|
+| Risk ratio (RR) | $p_I / p_C$ | Relative; intuitive |
+| Odds ratio (OR) | $\dfrac{p_I/(1-p_I)}{p_C/(1-p_C)}$ | Relative; used in logistic regression; exaggerates the RR when events are common |
+| Risk difference (RD) | $p_I - p_C$ | Absolute; most relevant to decisions |
+| Number needed to treat (NNT) | $1/\lvert RD \rvert$ | Absolute; depends on baseline risk and follow-up time |
+| Hazard ratio (HR) | Ratio of instantaneous event rates | Time-to-event; summarises a possibly changing effect as one number |
+
+: Effect measures for binary outcomes. {#tbl-binary-measures .striped}
+
+The choice matters. The RR and OR are similar for rare outcomes but diverge when events are common. Absolute effects depend on baseline risk: an RR of 0.75 means an NNT of 40 when the baseline risk is 10% but 400 when it is 1%. Extract both relative and absolute information where possible; if only a relative effect is reported, the control-arm risk lets you compute the absolute one.
+
+Papers rarely report everything a meta-analysis needs, so it is worth computing the measures once from first principles. For EMPEROR-Reduced:
+
+```{r}
+#| label: binary-first-principles
+events_I <- 361; n_I <- 1863   # empagliflozin
+events_C <- 462; n_C <- 1867   # placebo
+
+p_I <- events_I / n_I
+p_C <- events_C / n_C
+RR  <- p_I / p_C
+OR  <- (p_I / (1 - p_I)) / (p_C / (1 - p_C))
+RD  <- p_I - p_C
+
+# Standard errors on the log scale, used by meta-analysis
+se_log_RR <- sqrt(1/events_I - 1/n_I + 1/events_C - 1/n_C)
+se_log_OR <- sqrt(1/events_I + 1/(n_I - events_I) + 1/events_C + 1/(n_C - events_C))
+se_RD     <- sqrt(p_I * (1 - p_I) / n_I + p_C * (1 - p_C) / n_C)
+
+ci <- function(est, se, log = TRUE) {
+  if (log) exp(log(est) + c(-1, 1) * 1.96 * se) else est + c(-1, 1) * 1.96 * se
+}
+rbind(RR = c(RR, ci(RR, se_log_RR)),
+      OR = c(OR, ci(OR, se_log_OR)),
+      RD = c(RD, ci(RD, se_RD, log = FALSE))) |>
+  round(3)
+```
+
+The risk ratio is `r sprintf("%.2f", RR)` and the odds ratio `r sprintf("%.2f", OR)`: with a control-arm risk of `r round(100 * p_C)`%, the two already differ noticeably. The risk difference of `r sprintf("%.1f", 100 * RD)` percentage points corresponds to an NNT of about `r round(1 / abs(RD))` over the trial's 16 months.
+
+Hand-written formulas are worth understanding, but they are also how sign and transcription errors enter an analysis. For routine work, a function that takes the raw counts and returns every measure with its confidence interval is safer. `epiR::epi.2by2()` does this:
+
+```{r}
+#| label: epir
+tab <- matrix(c(events_I, n_I - events_I,
+                events_C, n_C - events_C),
+              nrow = 2, byrow = TRUE,
+              dimnames = list(Group = c("Empagliflozin", "Placebo"),
+                              Outcome = c("Event", "No event")))
+epiR::epi.2by2(as.table(tab), method = "cohort.count")
+```
+
+### The number needed to treat {#sec-data-nnt}
+
+The NNT is popular because it incorporates baseline risk in a single, apparently intuitive number. Its calculation is not error-free. An NNT is the reciprocal of a difference in *cumulative incidence over a stated period*. When follow-up differs between patients, simple proportions of patients with an event, or incidence rates per patient-time, are not cumulative incidences, and the NNT derived from them can be badly misleading; Kaplan–Meier estimates at a fixed time are needed instead [@suissa2015nnt]. Always report an NNT with its time horizon.
+
+The NNT also frames results favourably. An NNT of 250 could equally be described as 249 patients treated needlessly for each one who benefits; that is, 99.6% of treated patients gain nothing from treatment [@suissa2015nnt].
+
+### Continuous outcomes {#sec-data-continuous}
+
+For continuous outcomes (blood pressure, a symptom score, lung function) extract the mean, standard deviation and number of participants in each arm, and the timing of the measurement. The **mean difference** is the natural effect measure when all studies use the same scale; the **standardised mean difference** (SMD), the difference divided by the pooled SD, is used when studies measure the same construct on different scales.
+
+Papers often report a standard error, a confidence interval or a *P* value instead of the SD. The SD can then be recovered [@higgins_ch6]. Two situations must be distinguished.
+
+**A confidence interval for one group's mean.** The interval is the mean ± $t \times SE$, and $SD = SE \times \sqrt{n}$.
+
+**A confidence interval (or *P* value) for the difference between two groups.** Now $SE = SD_{pooled}\sqrt{1/n_1 + 1/n_2}$, so $SD_{pooled} = SE / \sqrt{1/n_1 + 1/n_2}$. Using $\sqrt{n}$ here, a common mistake, gives the wrong answer.
+
+```{r}
+#| label: sd-backcalc
+# (a) One arm reports its mean with a 95% CI: 24.1 (21.7 to 26.5), n = 60
+n1 <- 60
+se_arm <- (26.5 - 21.7) / (2 * qt(0.975, df = n1 - 1))
+sd_arm <- se_arm * sqrt(n1)
+
+# (b) A paper reports only the mean difference between arms, -5.0,
+#     with 95% CI -8.5 to -1.5, and 60 participants per arm
+n_I2 <- 60; n_C2 <- 60
+df   <- n_I2 + n_C2 - 2
+se_diff_ci <- (-1.5 - -8.5) / (2 * qt(0.975, df))
+sd_pooled_ci <- se_diff_ci / sqrt(1/n_I2 + 1/n_C2)
+
+# (c) ... or only the mean difference and its P value, P = 0.006
+se_diff_p <- abs(-5.0) / qt(1 - 0.006/2, df)
+sd_pooled_p <- se_diff_p / sqrt(1/n_I2 + 1/n_C2)
+
+round(c(sd_one_arm = sd_arm,
+        sd_pooled_from_ci = sd_pooled_ci,
+        sd_pooled_from_p  = sd_pooled_p), 2)
+```
+
+The three recovered SDs are about `r round(sd_arm, 1)`, `r round(sd_pooled_ci, 1)` and `r round(sd_pooled_p, 1)`. Had the $\sqrt{n}$ formula been misapplied to the difference in (b), the result would have been `r round(se_diff_ci * sqrt(n_I2 + n_C2), 1)`, wrong by a factor of two. Document every recovered value, and run a sensitivity analysis excluding studies that needed it.
+
+Once each arm has a mean, SD and number, let `metafor::escalc()` compute the effect size and its variance, consistently, for every study in the sheet:
+
+```{r}
+#| label: escalc-smd
+cont_dat <- data.frame(
+  study = "Example trial",
+  m1i = 24.1, sd1i = sd_arm, n1i = 60,   # intervention arm (SD recovered above)
+  m2i = 28.6, sd2i = 9.2,    n2i = 60)   # control arm (SD reported)
+
+escalc(measure = "SMD",
+       m1i = m1i, sd1i = sd1i, n1i = n1i,
+       m2i = m2i, sd2i = sd2i, n2i = n2i,
+       data = cont_dat)
+```
+
+The output has two columns that matter: `yi`, the effect size, and `vi`, its sampling variance, ready for meta-analysis. With `measure = "SMD"`, `yi` is not labelled as such, but it is **Hedges' *g***. The standardised mean difference divides the difference in means by the pooled standard deviation, so that trials using different scales for the same outcome can be combined (@sec-effects-smd):
+
+$$
+d = \frac{\bar x_1 - \bar x_2}{s_p}, \qquad
+s_p = \sqrt{\frac{(n_1 - 1) s_1^2 + (n_2 - 1) s_2^2}{n_1 + n_2 - 2}}.
+$$
+
+In small trials *d* slightly overestimates the true SMD. Hedges' *g* removes this bias by multiplying *d* by a correction factor *J*, which is close to 1 unless the trial is small:
+
+$$
+g = J \times d, \qquad J \approx 1 - \frac{3}{4(n_1 + n_2) - 9}.
+$$
+
+Computing it by hand confirms what `escalc()` returned:
+
+```{r}
+#| label: hedges-g
+with(cont_dat, {
+  s_p <- sqrt(((n1i - 1) * sd1i^2 + (n2i - 1) * sd2i^2) / (n1i + n2i - 2))
+  d   <- (m1i - m2i) / s_p
+  J   <- 1 - 3 / (4 * (n1i + n2i) - 9)
+  round(c(pooled_sd = s_p, d = d, J = J, hedges_g = J * d), 3)
+})
+```
+
+With 60 participants per arm, *J* is about 0.99, so *g* and *d* differ only in the second decimal place; with 10 per arm the correction would be about 4%.
+
+## The same study, many reports {#sec-data-reports}
+
+A single trial often generates many publications: the primary efficacy paper, secondary outcomes, long-term follow-up, subgroups, safety, cost-effectiveness, a protocol paper and several conference abstracts. EMPEROR-Reduced, for example, produced a primary paper in 2020 and further papers on renal outcomes, biomarkers and safety, all from the same 3730 participants. Treating these as separate studies double-counts participants and is one of the most consequential, and least recognised, errors in systematic reviews.
+
+Reports are linked to studies by the **trial registration number** (the most reliable link), by overlapping authors and institutions, by identical or nested numbers of participants, by recruitment dates and sites, and by explicit cross-references to "companion papers". At extraction, create one record per *study*, list every linked report, take each item from the most complete source, and record which report supplied each value.
+
+::: {.callout-important}
+## One study, one row
+Never enter data from two reports of the same study as separate rows of the extraction sheet.
+:::
+
+### Extraction as an audit of outcome reporting {#sec-data-switching}
+
+Every extraction is also a comparison with the registered protocol. Open the register entry ([ClinicalTrials.gov](https://clinicaltrials.gov), [ISRCTN](https://www.isrctn.com), the [EU Clinical Trials Register](https://www.clinicaltrialsregister.eu) or, for EU trials authorised since 2023, its successor [CTIS](https://euclinicaltrials.eu)) alongside the paper and compare the primary outcome, the secondary outcomes, the analysis population and the statistical analysis. Typical discrepancies are a primary outcome changed after randomisation, pre-specified secondary outcomes not reported, outcomes reported that were never registered, and an analysis population narrowed to exclude unfavourable participants. Such discrepancies are common in leading journals [@goldacre2019compare]. They are direct evidence of selective reporting and are recorded in the risk-of-bias assessment (@sec-bias-rob2).
+
+### Living reviews and continuous extraction {#sec-data-living}
+
+A living systematic review is updated as new evidence appears rather than every few years [@elliott2017living]. It needs automated search alerts, pre-specified triggers for an update (for example, any new trial with more than 500 participants), a version-controlled extraction form and pre-specified rules for adding new evidence to the analysis. Bayesian meta-analysis accommodates sequential updating naturally.
+
+Although this is a useful concept, the resources and the political will to maintain a living review are rarely available. A notable exception was the COVID-19 pandemic, when living reviews and living network meta-analyses of treatments were updated every few weeks as trials reported, and fed directly into living clinical guidelines [@siemieniuk2020covid].
+
+In a scripted review, an update is a short pipeline. The search function is the one built in @sec-search-function; the file names stand for wherever your own project keeps its extraction sheet and analysis script.
+
+```{r}
+#| label: living-pipeline
+#| eval: false
+# 1. Search for records added since the last update
+last_update <- as.Date(readLines("data/last_update.txt"))
+new_records <- fetch_rcts(mesh_terms = "heart failure",
+                          start = format(last_update, "%Y/%m/%d"),
+                          end   = format(Sys.Date(), "%Y/%m/%d"))
+
+# 2. Screen new records against the inclusion criteria (in duplicate)
+# 3. Extract eligible studies (in duplicate) into new_extraction
+
+# 4. Append to the existing extraction sheet, validate, and save
+extraction <- bind_rows(read.csv("data/extraction.csv"), new_extraction)
+validate_extraction(extraction)
+write.csv(extraction, "data/extraction.csv", row.names = FALSE)
+writeLines(format(Sys.Date()), "data/last_update.txt")
+
+# 5. Rerun the analysis
+source("analysis/meta_analysis.R")
+```
+
+Adding a study means rerunning one script, not rebuilding the analysis.
+
+## From extraction to synthesis {#sec-data-synthesis}
+
+Everything downstream of extraction (forest plots, heterogeneity, subgroup analyses, certainty ratings) is only as good as the extracted data. @tbl-sglt2 shows the extraction sheet for four large trials of SGLT2 inhibitors in heart failure: the primary composite of cardiovascular death or hospitalisation for heart failure, as reported in each trial's main publication [@packer2020emperor; @mcmurray2019dapa; @anker2021emperorp; @solomon2022deliver].
+
+```{r}
+#| label: tbl-sglt2
+#| tbl-cap: "Extracted data: cardiovascular death or hospitalisation for heart failure in four SGLT2 inhibitor trials."
+sglt2 <- data.frame(
+  study    = c("EMPEROR-Reduced 2020", "DAPA-HF 2019",
+               "EMPEROR-Preserved 2021", "DELIVER 2022"),
+  events_I = c(361, 386, 415, 512),
+  n_I      = c(1863, 2373, 2997, 3131),
+  events_C = c(462, 502, 511, 610),
+  n_C      = c(1867, 2371, 2991, 3132))
+kable(sglt2, col.names = c("Trial", "Events (SGLT2i)", "N (SGLT2i)",
+                           "Events (placebo)", "N (placebo)"))
+```
+
+From here, `escalc()` computes log risk ratios and their variances, and `rma()` fits a random-effects model (@sec-models-random). @fig-sglt2-forest previews the result; forest plots are the subject of @sec-viz.
+
+```{r}
+#| label: fig-sglt2-forest
+#| fig-cap: "Random-effects meta-analysis of four SGLT2 inhibitor trials."
+#| fig-width: 8
+#| fig-height: 3.5
+sglt2_es <- escalc(measure = "RR",
+                   ai = events_I, n1i = n_I, ci = events_C, n2i = n_C,
+                   data = sglt2, slab = study)
+res_sglt2 <- rma(yi, vi, data = sglt2_es, method = "REML")
+forest(res_sglt2, atransf = exp, at = log(c(0.6, 0.8, 1, 1.25)),
+       xlab = "Risk ratio (log scale)", header = "Trial")
+```
+
+The pooled risk ratio is `r sprintf("%.2f", exp(coef(res_sglt2)))` (95% CI `r sprintf("%.2f", exp(res_sglt2$ci.lb))` to `r sprintf("%.2f", exp(res_sglt2$ci.ub))`).
+
+### Validating the extraction sheet {#sec-data-validate}
+
+Before any analysis, check that every included study has exactly one record; that effect measures are on a consistent scale; that outcome definitions and timing windows are compatible; that the pre-specified primary outcome was the one extracted; and that the missing-data strategy has been applied consistently. Then look for red flags that call for re-extraction: events exceeding totals, standard errors of zero or less, confidence intervals that exclude their own point estimate, implausibly large effects, and a direction of effect that contradicts the paper's abstract.
+
+Many of these checks can be automated. The function below checks four of them and should be run on the extraction sheet before every analysis.
+
+```{r}
+#| label: validate-function
+validate_extraction <- function(df) {
+  issues <- list()
+  # Events cannot exceed totals, or be negative
+  bad_I <- with(df, events_I > n_I | events_I < 0)
+  bad_C <- with(df, events_C > n_C | events_C < 0)
+  if (any(bad_I, na.rm = TRUE)) issues$impossible_counts_I <- df$study[which(bad_I)]
+  if (any(bad_C, na.rm = TRUE)) issues$impossible_counts_C <- df$study[which(bad_C)]
+  # Log risk ratio and its standard error
+  log_rr <- with(df, log((events_I / n_I) / (events_C / n_C)))
+  se     <- with(df, sqrt(1/events_I - 1/n_I + 1/events_C - 1/n_C))
+  if (any(!is.finite(se) | se <= 0, na.rm = TRUE))
+    issues$invalid_se <- df$study[which(!is.finite(se) | se <= 0)]
+  # Implausibly large effects (|log RR| > 3, i.e. RR < 0.05 or > 20)
+  if (any(abs(log_rr) > 3, na.rm = TRUE))
+    issues$large_effect <- df$study[which(abs(log_rr) > 3)]
+  # Duplicate studies
+  if (any(duplicated(df$study)))
+    issues$duplicates <- df$study[duplicated(df$study)]
+
+  if (length(issues) == 0) message("All checks passed.") else print(issues)
+  invisible(issues)
+}
+
+validate_extraction(sglt2)
+```
+
+The real sheet passes. To see the function at work, introduce two typical errors: a duplicated row and a transposed number.
+
+```{r}
+#| label: validate-broken
+broken <- rbind(sglt2, sglt2[2, ])        # DAPA-HF entered twice
+broken$events_C[4] <- 6100                # 610 mistyped as 6100
+validate_extraction(broken)
+```
+
+Writing such a function takes half an hour; finding the same errors after the analysis has been written up takes much longer.
+
+## Key points {.unnumbered}
+
+1. Inclusion criteria are the operational definition of the estimand; every ambiguity left to be resolved later is a researcher degree of freedom.
+2. Time, and the strategy for intercurrent events, are part of the estimand: intention-to-treat and per-protocol results are not interchangeable.
+3. The question type determines the eligible designs, the effect measures and the risk-of-bias tool.
+4. In observational studies, check that eligibility, treatment assignment and time zero coincide; a claim of target trial emulation is a reason to check, not a guarantee.
+5. Extract numbers, not conclusions: "no significant difference" is not evidence of no difference.
+6. Extraction is done in duplicate, on a pre-specified, piloted form; disagreements are resolved, not averaged.
+7. One study is one record; multiple reports are linked, and the trial register is used to audit outcome reporting.
+8. Validate the extraction sheet in code before every analysis.
+
+## Exercises {.unnumbered}
+
+1. For the GLP-1 RA question in @sec-data-glp1, write operational inclusion criteria that decide, in advance, whether SELECT and PIONEER 6 are eligible. Justify each decision in terms of the estimand.
+2. Download the EMPEROR-Reduced paper [@packer2020emperor] and its registration (NCT03057977). Extract the primary outcome into the form in @sec-data-form, and note any discrepancies between the registered and published outcomes.
+3. Using `simulate_itb()`, explore how the bias depends on the proportion of patients who ever start the drug (`p_user`) and on the landmark time (`lm_time`). When does the landmark analysis come closest to the truth, and why?
+4. Rerun the INCEPTION analysis with the range of practical equivalence widened to 0.8–1.25. How do the probabilities change, and does your interpretation?
+5. Add two checks to `validate_extraction()`: that the reported confidence interval contains the reported point estimate, and that the direction of the computed risk ratio agrees with the reported one.
+
+## Further reading {.unnumbered}
+
+- @mckenzie_ch3, @li_ch5 and @higgins_ch6: Chapters 3, 5 and 6 of the *Cochrane Handbook*, on eligibility criteria, data collection and effect measures.
+- @hernan2016target and @hernan2016specifying on target trial emulation and how misalignment of time zero causes bias.
+- @kahan2024estimands for estimands and intercurrent events.
+- @whiting2026quadas3 and @wolff2019probast for QUADAS-3 and PROBAST.
+- @goldacre2019compare on outcome switching in published trials.

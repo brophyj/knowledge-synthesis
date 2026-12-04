@@ -1,0 +1,487 @@
+# Bayesian Meta-Analysis {#sec-bayes-ma}
+
+```{r}
+#| label: setup-ch13
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(purrr)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- explain what a posterior probability adds to a *P* value and a confidence interval for a clinical decision;
+- choose and justify priors for the mean effect and for the between-study standard deviation τ, and report a community of priors;
+- fit a Bayesian random-effects meta-analysis, summarise the posteriors for μ and τ, and derive the prediction for a new trial and the shrunken estimates for each trial;
+- update an earlier body of evidence with a new trial, and show how the conclusion depends on what was believed before;
+- turn a posterior distribution into a decision with pre-specified clinical thresholds;
+- carry out a Bayesian sensitivity analysis and follow a reporting workflow.
+
+**R packages:** `dplyr`, `tidyr`, `purrr`, `ggplot2`, `metafor`, `knitr`; `bayesmeta` and `brms` for the code that is shown but not run.
+:::
+
+@sec-bias-bayes introduced the Bayesian random-effects model and showed that, with enough studies and weak priors, it gives numbers close to a frequentist analysis while answering different questions. This chapter develops the approach: why the questions it answers matter, how to choose priors, and how a Bayesian meta-analysis resolves a controversy in which the same evidence was read as showing both that a treatment works and that it does not.
+
+## Why Bayesian? {#sec-bayes-ma-why}
+
+A frequentist meta-analysis answers the question "is the average effect different from zero?". Clinicians, guideline panels and patients ask different questions: how probable is it that the treatment helps, how probable is a benefit large enough to matter, and what should I expect in my patients? A posterior distribution answers these directly. Two examples show what the *P* value hides.
+
+```{r}
+#| label: fig-same-p
+#| fig-cap: "Two trials with P = 0.03. With a flat prior, the shaded area is the probability of a clinically important effect (RR < 0.95)."
+#| fig-width: 10
+#| fig-height: 3.4
+#| out-width: "100%"
+z <- qnorm(1 - 0.03 / 2)
+trl <- tibble::tibble(trial = c("Trial 1: 25 000 patients, RR 0.97", "Trial 2: 400 patients, RR 0.72"),
+                      rr = c(0.97, 0.72)) |>
+  mutate(se = abs(log(rr)) / z, p_imp = pnorm((log(0.95) - log(rr)) / se))
+curves <- trl |>
+  crossing(x = seq(log(0.4), log(1.4), length.out = 600)) |>
+  mutate(dens = dnorm(x, log(rr), se)) |>
+  group_by(trial) |> mutate(dens = dens / max(dens)) |> ungroup()
+ggplot(curves, aes(exp(x), dens)) +
+  geom_area(data = \(d) filter(d, exp(x) < 0.95), fill = "#B22222", alpha = 0.25) +
+  geom_line(linewidth = 1, colour = "#041E42") +
+  geom_vline(xintercept = 0.95, linetype = "dotted", colour = "grey40") +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey40") +
+  geom_text(data = trl, aes(x = 1.03, y = 0.85, label = sprintf("P = 0.03\nP(RR < 0.95) = %.2f", p_imp)),
+            hjust = 0, size = 3.6, colour = "#B22222") +
+  facet_wrap(~ trial) +
+  scale_x_log10(breaks = c(0.5, 0.7, 0.95, 1.2)) +
+  labs(x = "Risk ratio (log scale)", y = "Relative likelihood")
+```
+
+Both trials are "significant" at *P* = 0.03. Trial 1 estimates precisely an effect too small to matter; Trial 2 estimates imprecisely an effect that is probably important. The *P* value cannot distinguish them; the probability of a clinically important effect can.
+
+```{r}
+#| label: fig-absence
+#| fig-cap: "Two trials with P ≈ 0.3. The shaded area is the probability of an important benefit (HR < 0.9), with a flat prior."
+#| fig-width: 10
+#| fig-height: 3.4
+#| out-width: "100%"
+trl2 <- tibble::tibble(trial = c("Trial A: 900 patients, HR 0.93", "Trial B: 4400 patients, HR 0.97"),
+                       hr = c(0.93, 0.97), se = c(0.0675, 0.03)) |>
+  mutate(p = 2 * pnorm(-abs(log(hr)) / se), p_imp = pnorm((log(0.9) - log(hr)) / se))
+curves2 <- trl2 |>
+  crossing(x = seq(log(0.55), log(1.35), length.out = 600)) |>
+  mutate(dens = dnorm(x, log(hr), se)) |>
+  group_by(trial) |> mutate(dens = dens / max(dens)) |> ungroup()
+ggplot(curves2, aes(exp(x), dens)) +
+  geom_area(data = \(d) filter(d, exp(x) < 0.9), fill = "#B22222", alpha = 0.25) +
+  geom_line(linewidth = 1, colour = "#041E42") +
+  geom_vline(xintercept = 0.9, linetype = "dotted", colour = "grey40") +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey40") +
+  geom_text(data = trl2, aes(x = 0.57, y = 0.85, label = sprintf("P = %.2f\nP(HR < 0.9) = %.3f", p, p_imp)),
+            hjust = 0, size = 3.6, colour = "#B22222") +
+  facet_wrap(~ trial) +
+  scale_x_log10(breaks = c(0.6, 0.8, 0.9, 1, 1.2)) +
+  labs(x = "Hazard ratio (log scale)", y = "Relative likelihood")
+```
+
+Both are "not significant" and would usually be reported identically, as showing no benefit. Trial A is too small to tell: an important benefit still has a probability of about `r sprintf("%.0f%%", 100 * trl2$p_imp[1])`. Only Trial B, with its narrow interval, makes an important benefit unlikely. The conclusion comes from the posterior, or at least from the whole interval, not from the *P* value.
+
+The move from statistical output to clinical action is itself a skill: asking not only "is there an effect?" but "what should I do, given this evidence and what I knew before?". Bayesian analysis does not make that judgement, but it makes its ingredients explicit and gives it the right inputs: probabilities of effects large enough to matter, a prediction for new patients, and a clear statement of what was assumed.
+
+## Prior, likelihood and posterior {#sec-bayes-ma-framework}
+
+$$\text{posterior} \propto \text{likelihood} \times \text{prior}$$
+
+The **prior** describes what was believed about the effect before the new evidence, the **likelihood** what the new data say, and the **posterior** what is believed after combining them. With a normal prior and a normal likelihood the posterior is normal, with precision equal to the sum of the two precisions and mean equal to their precision-weighted average (@sec-bias-bayes-first). @fig-prior-update shows the update for a pooled RR of 0.90 with a standard error of 0.05 on the log scale, under two priors.
+
+```{r}
+#| label: fig-prior-update
+#| fig-cap: "Prior, likelihood and posterior for a pooled log RR of −0.10 (RR 0.90, SE 0.05), under a weakly informative and a sceptical prior. Curves scaled to the same height."
+#| fig-width: 10
+#| fig-height: 3.6
+#| out-width: "100%"
+y <- -0.10; s <- 0.05
+pri <- tibble::tibble(prior = factor(c("Weakly informative N(0, 0.5²)", "Sceptical N(0, 0.05²)"),
+                                     levels = c("Weakly informative N(0, 0.5²)", "Sceptical N(0, 0.05²)")),
+                      m0 = 0, s0 = c(0.5, 0.05)) |>
+  mutate(prec = 1 / s0^2 + 1 / s^2, pm = (m0 / s0^2 + y / s^2) / prec, ps = sqrt(1 / prec),
+         p_ben = pnorm(0, pm, ps))
+pri |>
+  crossing(x = seq(-0.45, 0.25, length.out = 500)) |>
+  mutate(Prior = dnorm(x, m0, s0), Likelihood = dnorm(x, y, s), Posterior = dnorm(x, pm, ps)) |>
+  pivot_longer(Prior:Posterior, names_to = "curve") |>
+  group_by(prior, curve) |> mutate(value = value / max(value)) |> ungroup() |>
+  ggplot(aes(exp(x), value, colour = curve, linetype = curve)) +
+  geom_line(linewidth = 1.1) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey60") +
+  geom_text(data = pri, aes(x = 0.68, y = 1.08, label = sprintf("P(RR < 1) = %.2f", p_ben)),
+            inherit.aes = FALSE, hjust = 0, size = 3.6) +
+  facet_wrap(~ prior) +
+  scale_colour_manual(values = c(Likelihood = "grey50", Prior = "#E69F00", Posterior = "#041E42"), name = NULL) +
+  scale_linetype_manual(values = c(Likelihood = "dashed", Prior = "dotted", Posterior = "solid"), name = NULL) +
+  scale_x_log10(breaks = c(0.7, 0.8, 0.9, 1, 1.1, 1.2)) +
+  labs(x = "Risk ratio (log scale)", y = "Scaled density") +
+  theme(legend.position = "top")
+```
+
+A weak prior lets the data speak. A sceptical prior as precise as the data pulls the estimate halfway to the null. Showing both is the point: it makes explicit how much a conclusion depends on prior belief.
+
+### Choosing priors for the effect {#sec-bayes-ma-priors}
+
+Four kinds of prior are useful for the mean effect μ [@spiegelhalter1994; @spiegelhalter2004].
+
+```{r}
+#| label: fig-prior-types
+#| fig-cap: "Four kinds of prior for a log risk ratio, shown on the risk ratio scale."
+#| fig-width: 10
+#| fig-height: 3
+#| out-width: "100%"
+lv <- c("Weakly informative\nN(0, 0.5²)", "Sceptical\nN(0, 0.1²)", "Enthusiastic\nN(−0.3, 0.3²)",
+        "Empirical\nN(−0.18, 0.12²)")
+tibble::tibble(type = factor(lv, levels = lv), m = c(0, 0, -0.3, -0.18), s = c(0.5, 0.1, 0.3, 0.12)) |>
+  crossing(x = seq(log(0.25), log(2.5), length.out = 400)) |>
+  mutate(d = dnorm(x, m, s)) |>
+  ggplot(aes(exp(x), d)) +
+  geom_line(linewidth = 1.1, colour = "#041E42") +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey60") +
+  facet_wrap(~ type, nrow = 1, scales = "free_y") +
+  scale_x_log10(breaks = c(0.5, 1, 2)) +
+  labs(x = "Risk ratio (log scale)", y = "Prior density") +
+  theme(axis.text.y = element_blank())
+```
+
+- **Weakly informative**: centred on no effect and wide. The usual primary analysis; the data dominate.
+- **Sceptical**: concentrated near the null. Does the evidence convince a doubter?
+- **Enthusiastic**: centred on a benefit suggested by mechanism or early trials. Does the evidence dissuade a believer?
+- **Empirical**: derived from earlier trials or an earlier meta-analysis. The most defensible informative prior when good precedent exists, provided the earlier evidence is relevant to the question.
+
+Reporting results under several such priors, a **community of priors**, shows whether a conclusion is robust to reasonable differences in prior belief. The usual objection, that priors are subjective, has a usual answer: every analysis makes assumptions (the model, the distributions, the treatment of heterogeneity), and a Bayesian analysis states one more of them openly. @gelman2017beyond suggest replacing the debate about "objective" and "subjective" with the virtues an analysis should have: transparency, consensus, impartiality, correspondence to observable reality, awareness of multiple perspectives and of context, and investigation of stability.
+
+### Priors for τ {#sec-bayes-ma-tau}
+
+The prior on τ matters most. With few studies, τ is barely identified (@sec-bias-bayes-smallk), and a frequentist estimate of zero is common. A prior that gives most of its weight to small and moderate heterogeneity, but allows large values, stabilises the estimate and carries its uncertainty into the results. Half-normal and half-*t* distributions are common choices. @turner2012tau and @turner2015priors derived empirical predictive distributions for τ² from thousands of Cochrane meta-analyses, by outcome type and type of comparison; these are the natural choice when a defensible informative prior is needed.
+
+### Prediction and shrinkage {#sec-bayes-ma-predict}
+
+Two outputs of a Bayesian random-effects model have no simple frequentist counterpart. The **posterior predictive distribution** for the true effect in a new trial, $\theta_{\text{new}} \sim N(\mu, \tau^2)$ averaged over the posterior of μ and τ, includes the uncertainty in both, not only sampling variability around fixed estimates. It is usually, though not always, wider than the frequentist prediction interval, because the frequentist interval treats $\hat\tau$ as known. And the posterior for each trial's own effect θ~i~ is **shrunk** towards the mean: small, noisy trials move most, large trials barely move, and the amount of shrinkage is set by τ, which the model learns from the data.
+
+## Colchicine after coronary events {#sec-bayes-ma-colchicine}
+
+Low-dose colchicine, an old anti-inflammatory drug, has been tested for the secondary prevention of cardiovascular events. The evidence offers an instructive sequence: an early meta-analysis that seemed conclusive, a large trial that found nothing, and meta-analyses that again found benefit [@brophy2025colchicine].
+
+### The 2022 meta-analysis {#sec-bayes-ma-colch-2022}
+
+@aw2022colchicine pooled seven trials of colchicine in patients with coronary disease undergoing percutaneous coronary intervention (six of them after an acute coronary syndrome) and reported a risk ratio for major adverse cardiovascular events of 0.73 (95% CI 0.61 to 0.87; *P* = 0.0003), with I² = 6%. The trials ranged from 30-day studies to COLCOT, a trial of 4745 patients followed for a median of 22.6 months [@tardif2019colcot]; their outcome definitions differed, and the pooled MACE did not include myocardial infarction.
+
+```{r}
+#| label: colch-data
+colch <- tibble::tribble(          # events / patients from the published forest plot
+  ~study,           ~ev_col, ~n_col, ~ev_pbo, ~n_pbo,
+  "CISR",                 1,     30,       8,     60,
+  "COLCHICINE-PCI",      24,    206,      25,    194,
+  "COLCOT",             131,   2366,     170,   2379,
+  "COPS",                24,    396,      41,    399,
+  "Deftereos 2013",      16,    100,      32,     96,
+  "LoDoCo-MI",            0,    119,       2,    118,
+  "O'Keefe 1992",        41,    130,      25,     67)
+dat <- escalc(measure = "RR", ai = ev_col, n1i = n_col, ci = ev_pbo, n2i = n_pbo,
+              data = colch, slab = study)                 # 0.5 added to cells of LoDoCo-MI
+m_dl <- rma(yi, vi, data = dat, method = "DL")            # as published
+m_hk <- rma(yi, vi, data = dat, method = "REML", test = "knha")
+pr_dl <- predict(m_dl, transf = exp)
+f_rr <- \(m) sprintf("%.2f (%.2f to %.2f)", exp(m$b[1]), exp(m$ci.lb), exp(m$ci.ub))
+tibble::tibble(Method = c("DerSimonian-Laird, Wald (as published)", "REML, Hartung-Knapp"),
+               `RR (95% CI)` = c(f_rr(m_dl), f_rr(m_hk)),
+               `95% prediction interval` = c(sprintf("%.2f to %.2f", pr_dl$pi.lb, pr_dl$pi.ub),
+                                             sprintf("%.2f to %.2f", predict(m_hk, transf = exp)$pi.lb,
+                                                     predict(m_hk, transf = exp)$pi.ub)),
+               P = sprintf("%.4f", c(m_dl$pval, m_hk$pval)),
+               `τ²` = sprintf("%.4f", c(m_dl$tau2, m_hk$tau2))) |>
+  kable(align = "lcccc", caption = "The 2022 colchicine meta-analysis, reproduced.")
+```
+
+DerSimonian-Laird reproduces the published result. With REML and a Hartung-Knapp interval the interval widens and *P* rises to `r sprintf("%.3f", m_hk$pval)`: seven trials, one of which (COLCOT) carries half the weight. REML estimates τ² = 0, so the frequentist prediction interval collapses onto the confidence interval, leaving no room for a new trial in a different population to differ. The published analysis reported no prediction interval at all; the DerSimonian-Laird one, `r sprintf("%.2f to %.2f", pr_dl$pi.lb, pr_dl$pi.ub)`, would have suggested that any new trial would show benefit.
+
+### The same seven trials, Bayesian {#sec-bayes-ma-colch-bayes}
+
+The grid function of @sec-bias-bayes-nn fits the normal-normal model exactly. Here the prior on μ is N(0, 1) on the log RR scale (95% of prior mass on RRs between 0.14 and 7), and the prior on τ is half-normal with scale 0.5 (median 0.34; 95% of mass below 0.98).
+
+```{r}
+#| label: bayes-grid-fn13
+bayes_nn <- function(yi, sei, mu_mean = 0, mu_sd = 1, tau_prior = \(t) 2 * dnorm(t, 0, 0.5),
+                     mu_range = c(-3, 2), tau_max = 2.5, grid = 400, n_draws = 40000) {
+  g  <- expand.grid(mu = seq(mu_range[1], mu_range[2], length.out = grid),
+                    tau = seq(0, tau_max, length.out = grid))
+  lp <- dnorm(g$mu, mu_mean, mu_sd, log = TRUE) + log(tau_prior(g$tau))
+  for (i in seq_along(yi)) lp <- lp + dnorm(yi[i], g$mu, sqrt(sei[i]^2 + g$tau^2), log = TRUE)
+  s  <- g[sample(nrow(g), n_draws, replace = TRUE, prob = exp(lp - max(lp))), ]
+  dm <- diff(mu_range) / (grid - 1); dt_ <- tau_max / (grid - 1)
+  s$mu  <- s$mu + runif(n_draws, -dm / 2, dm / 2)
+  s$tau <- abs(s$tau + runif(n_draws, -dt_ / 2, dt_ / 2))
+  tibble::tibble(mu = s$mu, tau = s$tau, new = rnorm(n_draws, s$mu, s$tau))
+}
+set.seed(2025)
+post_c <- bayes_nn(dat$yi, sqrt(dat$vi))
+q3 <- \(x) sprintf("%.2f (%.2f to %.2f)", exp(median(x)), exp(quantile(x, 0.025)), exp(quantile(x, 0.975)))
+```
+
+```{r}
+#| label: colch-bayesmeta
+#| eval: false
+# The same model with bayesmeta, which integrates numerically rather than on a grid
+library(bayesmeta)
+bma <- bayesmeta(dat, mu.prior.mean = 0, mu.prior.sd = 1,
+                 tau.prior = \(tau) dhalfnormal(tau, scale = 0.5))
+bma$summary; bma$pposterior(mu = log(0.85))
+```
+
+The posterior median RR is `r q3(post_c$mu)`, close to the frequentist estimate, and the posterior probability that colchicine reduces risk by at least 15% is high, `r sprintf("%.2f", mean(post_c$mu < log(0.85)))`. The difference is in the prediction: the 95% interval for the true effect in a new trial is `r sprintf("%.2f to %.2f", exp(quantile(post_c$new, 0.025)), exp(quantile(post_c$new, 0.975)))`, which, unlike the frequentist prediction interval, reaches past 1. Seven trials that agree with one another cannot rule out that a trial in a different population would find no benefit. `bayesmeta` gives the same posterior by numerical integration [@rover2020].
+
+```{r}
+#| label: fig-colch-post
+#| fig-cap: "Seven trials in the 2022 meta-analysis: posterior for the mean risk ratio (left; shaded area RR < 0.85) and prior and posterior for τ (right)."
+#| fig-width: 10
+#| fig-height: 3.6
+#| out-width: "100%"
+p_mu <- ggplot(post_c, aes(exp(mu))) +
+  geom_density(fill = "#56B4E9", alpha = 0.5, colour = "#041E42", adjust = 1.5) +
+  geom_vline(xintercept = 0.85, linetype = "dotted", colour = "grey40") +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey40") +
+  scale_x_log10(breaks = c(0.5, 0.7, 0.85, 1, 1.2), limits = c(0.4, 1.3)) +
+  labs(x = "Mean RR, colchicine vs control (log scale)", y = "Posterior density",
+       title = sprintf("μ: P(RR < 0.85) = %.2f", mean(post_c$mu < log(0.85))))
+p_tau <- ggplot(post_c, aes(tau)) +
+  geom_density(fill = "#B22222", alpha = 0.35, colour = "#B22222", adjust = 1.5) +
+  stat_function(fun = \(t) 2 * dnorm(t, 0, 0.5), linetype = "dashed", colour = "grey40") +
+  coord_cartesian(xlim = c(0, 1.5)) +
+  labs(x = "τ (between-trial SD of the log RR)", y = "Density",
+       title = "τ: posterior (shaded) and prior (dashed)")
+patchwork::wrap_plots(p_mu, p_tau)
+```
+
+The seven trials shift belief about τ towards small values, but leave a long tail: τ = 0, the frequentist estimate, is plausible, but so is appreciable heterogeneity. The frequentist analysis plugs in one value; the Bayesian analysis averages over all of them, which is why its prediction is wider.
+
+```{r}
+#| label: fig-colch-shrink
+#| fig-cap: "Observed risk ratios (open circles, 95% CI) and Bayesian shrunken estimates of each trial's true effect (filled, 95% credible interval). The dashed line is the posterior median of μ."
+#| fig-width: 8
+#| fig-height: 4
+shrink <- map_dfr(seq_len(nrow(dat)), \(i) {
+  v <- dat$vi[i]; t2 <- pmax(post_c$tau^2, 1e-8)
+  prec  <- 1 / v + 1 / t2
+  theta <- rnorm(nrow(post_c), (dat$yi[i] / v + post_c$mu / t2) / prec, sqrt(1 / prec))
+  tibble::tibble(study = dat$study[i], type = c("Observed", "Shrunken"),
+                 est = c(dat$yi[i], median(theta)),
+                 lo  = c(dat$yi[i] - 1.96 * sqrt(v), quantile(theta, 0.025)),
+                 hi  = c(dat$yi[i] + 1.96 * sqrt(v), quantile(theta, 0.975)))
+}) |>
+  mutate(study = factor(study, levels = rev(dat$study)))
+ggplot(shrink, aes(exp(est), study, colour = type, shape = type)) +
+  geom_vline(xintercept = 1, colour = "grey60") +
+  geom_vline(xintercept = exp(median(post_c$mu)), linetype = "dashed", colour = "#041E42") +
+  geom_pointrange(aes(xmin = exp(lo), xmax = exp(hi)), position = position_dodge(width = 0.55)) +
+  scale_x_log10(breaks = c(0.05, 0.2, 0.5, 1, 2)) +
+  scale_colour_manual(values = c(Observed = "grey50", Shrunken = "#041E42"), name = NULL) +
+  scale_shape_manual(values = c(Observed = 1, Shrunken = 16), name = NULL) +
+  labs(x = "Risk ratio (log scale)", y = NULL) +
+  theme(legend.position = "top")
+```
+
+The small trials, with very wide intervals, are pulled most of the way to the mean; COLCOT, the largest, barely moves. Shrinkage trades a small bias towards the ensemble for a large reduction in variance, and gives better estimates of each trial's true effect than the trial alone.
+
+### A large trial finds nothing {#sec-bayes-ma-clear}
+
+The CLEAR trial randomised 7062 patients after myocardial infarction at 104 centres in 14 countries to colchicine or placebo. Over a median follow-up of 3 years, the primary outcome (cardiovascular death, recurrent myocardial infarction, stroke or ischaemia-driven revascularisation) occurred in 322 of 3528 patients given colchicine (9.1%) and 327 of 3534 given placebo (9.3%): HR 0.99 (95% CI 0.85 to 1.16), *P* = 0.93 [@jolly2025clear]. The authors concluded that colchicine "did not reduce the incidence of the composite primary outcome". They acknowledged COLCOT, with a similar population and outcome, HR 0.77 (95% CI 0.61 to 0.96), as the most comparable earlier trial, but offered no quantitative synthesis of the two.
+
+Within months, several meta-analyses that included CLEAR concluded that colchicine is beneficial. The largest, by a collaboration that included the CLEAR investigators, pooled nine trials of 30 659 patients with coronary disease or stroke in a fixed-effect model and reported that colchicine reduced cardiovascular death, myocardial infarction or stroke by 12% (RR 0.88, 95% CI 0.81 to 0.95) [@dentremont2025]; another reported a 25% reduction in a broader composite [@samuel2025]. Read as dichotomies, these are contradictory: the treatment does not work, and the treatment works. Both statements are made from largely the same evidence, about somewhat different populations and outcomes. A Bayesian analysis asks a better question: how should CLEAR change what we believed before it?
+
+### Updating with a community of priors {#sec-bayes-ma-colch-update}
+
+Three priors describe three reasonable states of belief before CLEAR. All are normal on the log scale, with mean log(estimate) and standard deviation (log upper − log lower)/(2 × 1.96).
+
+- **Vague**, N(0, 2²): let CLEAR speak for itself.
+- **COLCOT**, N(−0.26, 0.12²): the trial the CLEAR investigators themselves named as most comparable.
+- **Earlier meta-analysis**, N(−0.31, 0.09²): the 2022 pooled estimate. Its trials were smaller, shorter and in a somewhat different population, and its outcome excluded infarction; whether it is exchangeable with CLEAR is a clinical judgement, which is exactly why it is one prior among several rather than the only one.
+
+CLEAR's result enters as a normal likelihood for the log hazard ratio. Because the priors and the likelihood are all normal, the update is the conjugate calculation of @sec-bias-bayes-first.
+
+```{r}
+#| label: clear-update
+y_cl <- log(0.99); s_cl <- (log(1.16) - log(0.85)) / (2 * 1.96)
+post_cl <- tibble::tibble(
+  Prior = factor(c("Vague", "COLCOT", "Earlier meta-analysis"),
+                 levels = c("Vague", "COLCOT", "Earlier meta-analysis")),
+  m0 = c(0, log(0.77), log(0.73)),
+  s0 = c(2, (log(0.96) - log(0.61)) / 3.92, (log(0.87) - log(0.61)) / 3.92)) |>
+  mutate(prec = 1 / s0^2 + 1 / s_cl^2,
+         pm = (m0 / s0^2 + y_cl / s_cl^2) / prec, ps = sqrt(1 / prec))
+post_cl |>
+  transmute(Prior,
+            `Prior HR (95%)` = sprintf("%.2f (%.2f to %.2f)", exp(m0), exp(m0 - 1.96 * s0), exp(m0 + 1.96 * s0)),
+            `Posterior HR (95% CrI)` = sprintf("%.2f (%.2f to %.2f)", exp(pm), exp(pm - 1.96 * ps), exp(pm + 1.96 * ps)),
+            `P(HR < 1)` = sprintf("%.2f", pnorm(0, pm, ps)),
+            `P(HR < 0.90)` = sprintf("%.2f", pnorm(log(0.90), pm, ps)),
+            `P(HR < 0.85)` = sprintf("%.2f", pnorm(log(0.85), pm, ps)),
+            `P(HR < 0.80)` = sprintf("%.2f", pnorm(log(0.80), pm, ps))) |>
+  kable(align = "lcccccc", caption = "Posterior after CLEAR under three priors (normal approximation).")
+```
+
+```{r}
+#| label: fig-clear-post
+#| fig-cap: "Prior (dotted) and posterior (solid) distributions of the hazard ratio after CLEAR, under three priors. The dashed line is the CLEAR likelihood."
+#| fig-width: 10
+#| fig-height: 3.4
+#| out-width: "100%"
+post_cl |>
+  crossing(x = seq(log(0.5), log(1.4), length.out = 500)) |>
+  mutate(Prior_d = dnorm(x, m0, s0), Posterior = dnorm(x, pm, ps), Likelihood = dnorm(x, y_cl, s_cl)) |>
+  pivot_longer(c(Prior_d, Posterior, Likelihood), names_to = "curve") |>
+  mutate(curve = recode(curve, Prior_d = "Prior")) |>
+  ggplot(aes(exp(x), value, colour = curve, linetype = curve)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 1, colour = "grey60") +
+  facet_wrap(~ Prior) +
+  scale_colour_manual(values = c(Likelihood = "grey50", Prior = "#E69F00", Posterior = "#041E42"), name = NULL) +
+  scale_linetype_manual(values = c(Likelihood = "dashed", Prior = "dotted", Posterior = "solid"), name = NULL) +
+  scale_x_log10(breaks = c(0.6, 0.8, 1, 1.2)) +
+  labs(x = "Hazard ratio (log scale)", y = "Density") +
+  theme(legend.position = "top", axis.text.y = element_blank())
+```
+
+With the vague prior the posterior is CLEAR's own result, and the probability of any benefit is about one half. With the COLCOT prior it is `r sprintf("%.0f%%", 100 * pnorm(0, post_cl$pm[2], post_cl$ps[2]))`, and with the earlier meta-analysis `r sprintf("%.0f%%", 100 * pnorm(0, post_cl$pm[3], post_cl$ps[3]))`. But under every prior the probability of a reduction of 15% or more is modest, at most `r sprintf("%.0f%%", 100 * pnorm(log(0.85), post_cl$pm[3], post_cl$ps[3]))`. CLEAR has made a large benefit unlikely without eliminating a modest one. That is a statement both the trialists and the meta-analysts could accept, and neither "no effect" nor "a 12% reduction" conveys it.
+
+The normal approximation is adequate for a trial this large. With small trials or rare events, the counts can be modelled directly with a binomial likelihood. `brms` fits such a model; the grid cannot, because each trial adds a baseline-risk parameter.
+
+```{r}
+#| label: clear-brms
+#| eval: false
+library(brms)
+arms <- tibble::tibble(study = "CLEAR", treat = c(1, 0), r = c(322, 327), n = c(3528, 3534))
+priors <- list(vague  = prior(normal(0, 2), class = b),          # log OR for treat
+               colcot = prior(normal(-0.26, 0.12), class = b),
+               meta   = prior(normal(-0.31, 0.09), class = b))
+fit_vague <- brm(r | trials(n) ~ 1 + treat, family = binomial(), data = arms,
+                 prior = priors$vague, seed = 2025)
+fit_colcot <- update(fit_vague, prior = priors$colcot)          # Stan recompiles for a new prior
+fit_meta   <- update(fit_vague, prior = priors$meta)
+```
+
+This model works on the odds ratio scale for cumulative incidence, which with 9% event rates is close to the hazard ratio; with several trials, add `(1 | study)` for study-specific baselines and treatment effects.
+
+### Adding CLEAR to the trials {#sec-bayes-ma-colch-eight}
+
+Using earlier evidence as a prior treats it as exchangeable with the new trial up to the uncertainty in the prior. The alternative is to put CLEAR into the random-effects model as an eighth trial, so that its disagreement with the others is treated as heterogeneity.
+
+```{r}
+#| label: colch-eight
+dat8 <- escalc(measure = "RR", ai = ev_col, n1i = n_col, ci = ev_pbo, n2i = n_pbo, slab = study,
+               data = bind_rows(colch, tibble::tibble(study = "CLEAR", ev_col = 322, n_col = 3528,
+                                                      ev_pbo = 327, n_pbo = 3534)))
+set.seed(2025)
+post_c8 <- bayes_nn(dat8$yi, sqrt(dat8$vi))
+pr8 <- predict(rma(yi, vi, data = dat8, method = "REML"), transf = exp)
+pr7 <- predict(rma(yi, vi, data = dat, method = "REML"), transf = exp)
+pi_txt <- \(x) sprintf("%.2f to %.2f", exp(quantile(x, 0.025)), exp(quantile(x, 0.975)))
+tibble::tibble(Evidence = c("2022 meta-analysis, 7 trials", "7 trials + CLEAR"),
+               `Mean RR, Bayesian (95% CrI)` = c(q3(post_c$mu), q3(post_c8$mu)),
+               `τ, posterior median` = sprintf("%.2f", c(median(post_c$tau), median(post_c8$tau))),
+               `New trial, frequentist (REML)` = c(sprintf("%.2f to %.2f", pr7$pi.lb, pr7$pi.ub),
+                                                   sprintf("%.2f to %.2f", pr8$pi.lb, pr8$pi.ub)),
+               `New trial, Bayesian` = c(pi_txt(post_c$new), pi_txt(post_c8$new))) |>
+  kable(align = "lcccc", caption = "Before and after adding CLEAR as an eighth trial.")
+```
+
+CLEAR is by far the largest trial, but in a random-effects model it pulls the mean less than it would in a fixed-effect analysis, and because it disagrees with the earlier trials it raises the estimated heterogeneity, which widens the prediction for a new trial. Which analysis is preferable depends on a judgement the data cannot make: whether CLEAR's population, timing of treatment and outcome make it one more draw from the same distribution as the earlier trials, or a different and more relevant question. Prediction intervals quoted for "the colchicine evidence" therefore need a statement of which trials, which model and which prior on τ produced them; intervals from different evidence sets or models cannot be compared.
+
+### From posterior to decision {#sec-bayes-ma-decision}
+
+A posterior becomes a decision through thresholds chosen *before* seeing the results. Suppose a relative reduction of less than 5% is too small to justify a daily drug with gastrointestinal side effects (a region of practical equivalence), a reduction of 15% or more is clearly worthwhile, and the range between is a grey zone in which the choice depends on the patient.
+
+```{r}
+#| label: fig-decision
+#| fig-cap: "Posterior probability after CLEAR of little or no benefit (HR ≥ 0.95), a grey zone (0.85 to 0.95) and important benefit (HR < 0.85), under three priors."
+#| fig-width: 8
+#| fig-height: 3.4
+post_cl |>
+  mutate(`Important benefit (HR < 0.85)` = pnorm(log(0.85), pm, ps),
+         `Grey zone (0.85 to 0.95)` = pnorm(log(0.95), pm, ps) - pnorm(log(0.85), pm, ps),
+         `Little or none (HR ≥ 0.95)` = 1 - pnorm(log(0.95), pm, ps)) |>
+  pivot_longer(c(starts_with("Important"), starts_with("Grey"), starts_with("Little")),
+               names_to = "Region", values_to = "p") |>
+  mutate(Region = factor(Region, levels = c("Little or none (HR ≥ 0.95)", "Grey zone (0.85 to 0.95)",
+                                            "Important benefit (HR < 0.85)"))) |>
+  ggplot(aes(p, Prior, fill = Region)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = ifelse(p > 0.06, sprintf("%.0f%%", 100 * p), "")),
+            position = position_stack(vjust = 0.5), colour = "white", fontface = "bold") +
+  scale_fill_manual(values = c("#B22222", "#E69F00", "#2E7D32"), name = NULL) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Posterior probability after CLEAR", y = NULL) +
+  theme(legend.position = "bottom")
+```
+
+If most of the mass lies in the first region, recommend against; in the last, recommend for; spread across them, share the decision with the patient or seek more evidence. Whatever the prior, most of the mass now lies outside "important benefit". A reasonable conclusion is that colchicine provides at most a modest benefit after myocardial infarction: the evidence does not support a strong recommendation, but neither does it rule out benefit for some patients, and a discussion of the uncertainty (and of the side effects) is appropriate.
+
+### Sensitivity beyond the prior on μ {#sec-bayes-ma-sensitivity}
+
+With seven trials the data say little about τ, so its prior matters, mainly for the prediction.
+
+```{r}
+#| label: tbl-colch-tau
+#| tbl-cap: "The seven trials of the 2022 meta-analysis: sensitivity to the prior on τ."
+set.seed(7)
+tau_priors <- list(`Half-normal(0.1)` = \(t) 2 * dnorm(t, 0, 0.1),
+                   `Half-normal(0.5)` = \(t) 2 * dnorm(t, 0, 0.5),
+                   `Half-normal(1)`   = \(t) 2 * dnorm(t, 0, 1),
+                   `Half-Cauchy(0.5)` = \(t) 2 * dcauchy(t, 0, 0.5))
+imap_dfr(tau_priors, \(pr, nm) {
+  p <- bayes_nn(dat$yi, sqrt(dat$vi), tau_prior = pr)
+  tibble::tibble(`Prior on τ` = nm, `RR (95% CrI)` = q3(p$mu),
+                 `New trial (95%)` = sprintf("%.2f to %.2f", exp(quantile(p$new, 0.025)), exp(quantile(p$new, 0.975))),
+                 `P(RR < 0.85)` = sprintf("%.2f", mean(p$mu < log(0.85))))
+}) |> kable(align = "lccc")
+```
+
+The mean barely changes, but the prediction for a new trial ranges from narrow to very wide, depending on how much heterogeneity the prior allows. A leave-one-out analysis (@sec-hetero-loo) can be run the same way, by refitting the model without each trial in turn; it checks robustness *within* the evidence, but cannot reveal that the evidence base as a whole is unrepresentative. Every trial in the 2022 meta-analysis pointed the same way; the much larger CLEAR did not.
+
+## A Bayesian workflow {#sec-bayes-ma-workflow}
+
+| Step | Content |
+|---|---|
+| 1. Ask the clinical question | Not "does it work?" but "how probable is a benefit large enough to change practice?" |
+| 2. Pre-specify thresholds | What counts as important benefit, and what as practically no effect |
+| 3. Choose and justify priors | Weakly informative primary analysis; sceptical, enthusiastic or empirical alternatives; a defensible prior on τ |
+| 4. Fit the model | Grid or `bayesmeta` for the normal-normal model; `brms` for binomial data, covariates or complex structures; check convergence (R̂, effective sample size) |
+| 5. Report the posterior | Median and 95% credible interval, the prediction for a new trial, and the probability of each pre-specified region |
+| 6. Test sensitivity | Community of priors for μ and τ; leave-one-out; risk of bias |
+| 7. State the clinical conclusion | For example: "under a vague prior the probability of a reduction of at least 15% is X%; under the COLCOT prior, Y%" |
+
+: A Bayesian workflow for a clinical meta-analysis. {#tbl-bayes-workflow .striped}
+
+A meta-analysis is only as reliable as the studies in it. Several meta-analyses agreeing does not make a conclusion correct if they share the same trials and the same assumptions, and the clinical questions (crossovers, blinding, the timing and definition of outcomes) matter as much as the statistical ones. What the Bayesian approach adds is a transparent way to combine evidence with what was known before, and to express the result in the probabilities that decisions need.
+
+## Key points {.unnumbered}
+
+1. A posterior distribution answers the questions clinicians ask: the probability of benefit, of an important benefit, and the expected effect in a new setting.
+2. Two "significant" results can have very different clinical meaning, and two "non-significant" ones very different implications; the whole distribution, not the *P* value, tells them apart.
+3. Choose priors openly and report a community of priors (weakly informative, sceptical, enthusiastic, empirical). The prior on τ matters most with few studies; empirical distributions are available.
+4. The Bayesian prediction for a new trial includes the uncertainty in μ and τ; shrinkage gives better estimates of each trial's effect.
+5. Updating an earlier body of evidence with a new trial reconciles results that dichotomous reporting presents as contradictory, as for colchicine and CLEAR.
+6. Pre-specified thresholds turn a posterior into a decision.
+
+## Exercises {.unnumbered}
+
+1. Using the conjugate update, find the standard deviation of a sceptical prior centred on HR = 1 that leaves P(HR < 0.9) after CLEAR below 5%.
+2. Refit the seven trials of the 2022 meta-analysis with a Turner empirical prior for τ² appropriate to a semi-objective outcome comparing a drug with placebo (see @turner2015priors). How do the prediction interval and P(RR < 0.85) change?
+3. Compare the eight-trial random-effects analysis with the analysis that uses the 2022 meta-analysis as a prior for CLEAR. Why do they give different posteriors for the mean? Which better reflects the differences between the trials?
+4. Repeat the shrinkage plot with a half-normal(0.1) prior on τ. Which trials move, and why?
+5. Write a one-paragraph summary of the colchicine evidence for a patient, using posterior probabilities rather than *P* values.
+
+## Further reading {.unnumbered}
+
+- @spiegelhalter2004 and @spiegelhalter1994 on Bayesian approaches to trials, including sceptical and enthusiastic priors.
+- @brophy2021bayes and @brophy2025colchicine on Bayesian analyses of cardiovascular trials and of the colchicine evidence.
+- @turner2012tau and @turner2015priors on empirical priors for heterogeneity.
+- @rover2020 for `bayesmeta`; @burkner2017 for `brms`.
+- @gelman2013bda and @mcelreath2020 for Bayesian modelling in general.
+- @Brophy1995Placing for an early Bayesian reading of cardiovascular trial evidence.

@@ -1,0 +1,512 @@
+# Missing Data {#sec-missing}
+
+```{r}
+#| label: setup-ch14
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(purrr)
+  library(nlme)
+  library(mice)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- distinguish the kinds of data that can be missing in a meta-analysis, and the tools for each;
+- define MCAR, MAR and MNAR, recognise which is plausible in a given trial, and explain why MAR cannot be verified;
+- explain, with a simulation, what complete-case analysis, LOCF, BOCF, single and multiple imputation and mixed models each assume, and when each is biased;
+- recover missing standard deviations from confidence intervals, *P* values, medians and quartiles, and explain why change-score SDs depend on an unknown correlation;
+- apply the informative missingness odds ratio (IMOR) to a meta-analysis of binary outcomes, including different assumptions by arm, a tipping-point analysis and an uncertain IMOR;
+- extract and report missing-data information, and carry it into risk of bias and GRADE.
+
+**R packages:** `dplyr`, `tidyr`, `purrr`, `ggplot2`, `metafor`, `mice`, `nlme`, `knitr`; `metamedian` and `metasens` for code that runs where they are installed.
+:::
+
+Every meta-analysis has missing data. Whole studies may be unpublished, outcomes may be measured but not reported, summary statistics may be incomplete, and within each trial some participants' outcomes are never observed. This chapter deals mainly with the last two: missing participants and missing summary statistics. Missing studies, the subject of publication bias, are taken up in @sec-pubbias.
+
+## The scale of the problem {#sec-missing-scale}
+
+In a review of 77 trials published in the *BMJ*, *JAMA*, *Lancet* and *NEJM* in the second half of 2013, 95% reported some missing outcome data, with a median of 9% of participants missing (range 0% to 70%). The primary analysis used complete cases in 45%, simple imputation such as last observation carried forward in 27%, model-based methods in 19% and multiple imputation in 8%; only 35% reported a sensitivity analysis [@bell2014missing]. In a review of 235 trials with a statistically significant binary outcome in five leading journals (median loss to follow-up 6%), 0% to 33% of results were no longer significant under plausible assumptions about the participants lost [@akl2012lostit].
+
+For the meta-analyst the problem compounds. A trial reports a number analysed, rarely the mechanism of missingness, and sometimes not even the method used to handle it. Different trials use different methods, and pooling them combines estimates that may answer slightly different questions, weighted by size rather than by data quality.
+
+| What is missing | Common reasons | Main tools |
+|---|---|---|
+| Whole studies | Publication bias; incomplete searching | Registers, funnel plots, selection models (@sec-pubbias) |
+| Outcomes within a study | Not measured; selective outcome reporting | Protocols and registers; RoB 2 domain 5; contact authors |
+| Summary statistics | Medians, *P* values or intervals reported instead of means and SDs | Back-calculation; Hozo, Wan and Luo formulas (@sec-missing-sd) |
+| Individual participants | Dropout, loss to follow-up, no intention-to-treat analysis | RoB 2 domain 3; IMOR and sensitivity analyses (@sec-missing-imor) |
+| Study-level characteristics, subgroups | Not measured or not reported | Contact authors; individual participant data (@sec-ipd) |
+
+: What can be missing in a meta-analysis (after the *Cochrane Handbook*, Table 10.12.a). {#tbl-missing-types .striped}
+
+Missing study-level data mainly limit *which* questions can be asked; a subgroup analysis restricted to the trials that chose to report the subgroup is itself open to selective reporting. Missing participants bias the *answers*.
+
+## Mechanisms of missingness {#sec-missing-mechanisms}
+
+Three mechanisms, defined by Rubin, describe how the probability that an outcome is missing relates to the data.
+
+- **Missing completely at random (MCAR).** Missingness depends on neither observed nor unobserved data: $P(\text{missing} \mid Y_{obs}, Y_{mis}) = P(\text{missing})$. The complete cases are a random subsample, and analysing them is unbiased, with some loss of precision. A dropped laboratory sample is the classic example; in trials, MCAR is rare.
+- **Missing at random (MAR).** Missingness depends only on observed data: $P(\text{missing} \mid Y_{obs}, Y_{mis}) = P(\text{missing} \mid Y_{obs})$. Older or sicker patients may drop out more, but given their age and baseline severity, dropout is random. Analyses that condition on the variables that predict missingness (multiple imputation, mixed models) are valid.
+- **Missing not at random (MNAR).** Missingness depends on the unobserved outcome itself, even after conditioning on everything observed. Patients who are not improving stop attending; patients with adverse effects withdraw. No analysis of the observed data alone is guaranteed valid.
+
+The distinction between MAR and MNAR cannot be tested from the data, because it concerns values that were never observed. @fig-mechanisms simulates the same 2000 patients under each mechanism.
+
+```{r}
+#| label: fig-mechanisms
+#| fig-cap: "The same 2000 simulated patients under three missingness mechanisms. Bars: observed (navy) and missing (red) outcomes, stacked. Lines: the true mean of everyone (black), the mean of the observed (orange, dotted) and an estimate adjusted for the observed baseline value (green, dashed)."
+#| fig-width: 10
+#| fig-height: 4
+#| out-width: "100%"
+set.seed(42)
+n <- 2000
+baseline <- rnorm(n)                                        # observed for everyone
+y <- 0.7 * baseline + rnorm(n, 0, sqrt(1 - 0.7^2))          # final outcome (higher = worse)
+miss <- list(MCAR = rbinom(n, 1, 0.30),                     # a coin flip
+             MAR  = rbinom(n, 1, plogis(-1 + 1.5 * baseline)),  # depends on observed baseline
+             MNAR = rbinom(n, 1, plogis(-1 + 1.5 * y)))         # depends on the outcome itself
+est <- imap_dfr(miss, \(m, nm) {
+  obs <- m == 0
+  fit <- lm(y ~ baseline, subset = obs)
+  tibble::tibble(Mechanism = nm, pct = 100 * mean(m),
+                 `True mean (everyone)` = mean(y), `Mean of observed only` = mean(y[obs]),
+                 `Baseline-adjusted estimate` = mean(predict(fit, newdata = data.frame(baseline))))
+}) |> mutate(Mechanism = factor(Mechanism, c("MCAR", "MAR", "MNAR")))
+lines <- est |> select(-pct) |>
+  pivot_longer(-Mechanism, names_to = "Estimate", values_to = "x") |>
+  mutate(Estimate = factor(Estimate, c("True mean (everyone)", "Mean of observed only",
+                                       "Baseline-adjusted estimate")))
+lab <- est |> mutate(label = sprintf("%.0f%% missing\nbias, observed: %+.2f\nbias, adjusted: %+.2f", pct,
+                                     `Mean of observed only` - `True mean (everyone)`,
+                                     `Baseline-adjusted estimate` - `True mean (everyone)`))
+imap_dfr(miss, \(m, nm) tibble::tibble(Mechanism = nm, y = y,
+                                       Status = ifelse(m == 1, "Missing", "Observed"))) |>
+  mutate(Status = factor(Status, c("Observed", "Missing")),
+         Mechanism = factor(Mechanism, c("MCAR", "MAR", "MNAR"))) |>
+  ggplot(aes(y)) +
+  geom_histogram(aes(fill = Status), bins = 35, colour = "white") +
+  geom_vline(data = lines, aes(xintercept = x, colour = Estimate, linetype = Estimate), linewidth = 1.1) +
+  geom_label(data = lab, aes(x = -2.5, y = Inf, label = label), inherit.aes = FALSE,
+             hjust = 0, vjust = 1.1, size = 3, fill = "white", label.size = 0, lineheight = 0.9) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.5))) +
+  facet_wrap(~ Mechanism) +
+  scale_fill_manual(values = c(Observed = "#041E42", Missing = "#B22222"), name = NULL) +
+  scale_colour_manual(values = c("black", "#E69F00", "#2E7D32"), name = NULL) +
+  scale_linetype_manual(values = c("solid", "dotted", "dashed"), name = NULL) +
+  coord_cartesian(xlim = c(-2.5, 2.5)) +
+  labs(x = "Final outcome (higher = worse)", y = "Patients") +
+  theme(legend.position = "bottom", legend.box = "vertical")
+```
+
+Under MCAR the observed mean is unbiased. Under MAR the patients who were sicker at baseline drop out, so the observed mean looks too good; because baseline is observed, adjusting for it removes the bias. Under MNAR, dropout depends on the outcome itself, and adjustment for baseline helps only partly.
+
+In most drug trials MNAR is plausible: patients who are not improving stop treatment, patients with adverse effects withdraw, and deteriorating patients become too ill to attend. Yet trials' primary analyses almost always assume MCAR or MAR. The recommended practice is a primary analysis under a plausible MAR assumption *plus* sensitivity analyses that explore departures towards MNAR [@little2012nrc]. If dropout differs between arms for reasons related to the outcome, the comparison of completers is no longer randomised, and the bias can favour either arm. The STRIDE trial assessed in @sec-bias is an example: about 15% of participants were missing at 52 weeks, more in the placebo arm, and placebo patients who were not improving plausibly left more often.
+
+No analysis can recover information that was never collected. Trial features that reduce missing data (follow-up continued after treatment is stopped, flexible dosing, rescue medication built into the protocol, outcomes less prone to missingness) point to a lower risk of bias in RoB 2 domain 3. Some designs reduce missing data at a price: run-in periods and randomised withdrawal designs exclude, before randomisation, patients who cannot tolerate or adhere to the drug, so that harms are underestimated and the results apply to a selected group, an issue of indirectness rather than risk of bias.
+
+## Handling methods and their assumptions {#sec-missing-methods}
+
+Every method for handling missing outcomes is an assumption about what those outcomes would have been. Knowing which assumption each trial made tells the meta-analyst which trials may be biased, and in which direction.
+
+| Method | Assumption | Consequence | Use in meta-analysis |
+|---|---|---|---|
+| Complete case (available case) | MCAR, or MAR given the covariates in the model | Unbiased under MCAR; biased under MNAR | The usual primary analysis; a starting point |
+| Last observation carried forward (LOCF) | Outcome frozen at dropout | Biased, often towards the null; CIs too narrow | Common in trials; accept with caution |
+| Baseline observation carried forward (BOCF) | Dropouts return to baseline | Erases any improvement among dropouts | Some regulatory analyses |
+| Worst or best case | All missing had the worst (best) outcome | Bounds, not estimates | Extreme sensitivity check |
+| Single imputation (mean, regression) | MAR | SEs too small | Not as primary analysis |
+| Multiple imputation | MAR | Valid under MAR with a good imputation model | Needs individual data; prefer the trial's MI estimate |
+| Likelihood-based (mixed models) | MAR | Valid under MAR | Needs individual data; prefer the trial's estimate |
+| IMOR, δ-adjustment (pattern mixture) | Specified departure from MAR | Quantifies sensitivity to MNAR | Recommended sensitivity analysis with aggregate data |
+
+: Methods for missing outcome data (adapted from Egger, Higgins and Davey Smith, *Systematic Reviews in Health Research*, 3rd ed., Table 11.1). {#tbl-missing-methods .striped}
+
+### One simulated trial, three mechanisms {#sec-missing-sim}
+
+To see these assumptions at work, we simulate a trial of a depression-type score (higher is worse), measured at baseline and three follow-up visits in 150 patients per arm. Both arms improve; by visit 3 the active arm has improved 6 points more (true effect −6). Patients drop out with the same rule in both arms: under MCAR, 10% of those remaining at each visit by chance; under MAR, with a probability that rises with lack of improvement at the *previous* (observed) visit; under MNAR, with lack of improvement at the *current* (unobserved) visit. Under MAR and MNAR the placebo arm, with more non-improvers, loses more patients. Each scenario is simulated 150 times, and each simulated trial is analysed six ways, all adjusting for baseline.
+
+```{r}
+#| label: missing-sim
+sim_trial <- function(n = 150, mech = "MCAR", effect = -6) {
+  trt <- rep(0:1, each = n)
+  u   <- rnorm(2 * n, 0, 4)                                   # patient level
+  s   <- rnorm(2 * n, 0, 6)                                   # patient response
+  Y   <- sapply(0:3, \(t) 30 + u + (-3 + trt * effect / 3 + s / 3) * t + rnorm(2 * n, 0, 4))
+  R   <- matrix(TRUE, 2 * n, 4)                               # TRUE = observed
+  for (t in 2:4) {
+    worse_prev <- Y[, t - 1] - Y[, 1] + 3 * (t - 2)           # lack of improvement, previous visit
+    worse_now  <- Y[, t]     - Y[, 1] + 3 * (t - 1)           # ... current visit (unseen if missing)
+    lp <- switch(mech, MCAR = rep(-2.2, 2 * n),               # plogis(-2.2) = 10% per visit
+                 MAR = -2.2 + 0.3 * worse_prev, MNAR = -2.2 + 0.3 * worse_now)
+    R[, t] <- R[, t - 1] & rbinom(2 * n, 1, plogis(lp)) == 0  # monotone dropout
+  }
+  Yobs <- Y; Yobs[!R] <- NA
+  list(Y = Y, Yobs = Yobs, trt = trt)
+}
+coefse <- function(fit, term = "trt") {
+  s <- if (inherits(fit, "gls")) summary(fit)$tTable else summary(fit)$coefficients
+  c(est = s[term, 1], se = s[term, 2])
+}
+analyse <- function(d) {
+  Yo <- d$Yobs; trt <- d$trt; y0 <- Yo[, 1]; y3 <- Yo[, 4]
+  last <- apply(Yo, 1, \(r) tail(na.omit(r), 1))
+  out <- list(
+    `No missing data` = coefse(lm(d$Y[, 4] ~ trt + y0)),     # benchmark, before dropout
+    `Complete case`   = coefse(lm(y3 ~ trt + y0)),
+    LOCF              = coefse(lm(last ~ trt + y0)),
+    BOCF              = coefse(lm(ifelse(is.na(y3), y0, y3) ~ trt + y0)),
+    `Mean imputation` = coefse(lm(ifelse(is.na(y3), ave(y3, trt, FUN = \(x) mean(x, na.rm = TRUE)), y3) ~ trt + y0)))
+  imp <- mice(data.frame(trt, y0, y1 = Yo[, 2], y2 = Yo[, 3], y3), m = 5, method = "norm", printFlag = FALSE)
+  pm  <- summary(pool(with(imp, lm(y3 ~ trt + y0))))
+  out$`Multiple imputation` <- c(est = pm$estimate[2], se = pm$std.error[2])
+  N    <- length(trt)
+  long <- tibble::tibble(id = rep(1:N, 3), trt = rep(trt, 3), y0 = rep(y0, 3),
+                         visit = factor(rep(1:3, each = N)), y = c(Yo[, 2:4])) |> filter(!is.na(y))
+  mm <- gls(y ~ visit * trt + visit * y0, data = long,           # mixed model for repeated measures
+            correlation = corSymm(form = ~ as.integer(visit) | id),
+            weights = varIdent(form = ~ 1 | visit))
+  V  <- vcov(mm)[c("trt", "visit3:trt"), c("trt", "visit3:trt")]
+  out$`Mixed model (MMRM)` <- c(est = sum(coef(mm)[c("trt", "visit3:trt")]), se = sqrt(sum(V)))
+  bind_rows(out, .id = "method")
+}
+set.seed(629)
+sims <- map_dfr(c("MCAR", "MAR", "MNAR"), \(m) map_dfr(1:150, \(r) {
+  d <- sim_trial(mech = m)
+  analyse(d) |> mutate(mech = m, miss_pbo = mean(is.na(d$Yobs[d$trt == 0, 4])),
+                       miss_act = mean(is.na(d$Yobs[d$trt == 1, 4])))
+}))
+sim_summary <- sims |>
+  mutate(mech = factor(mech, c("MCAR", "MAR", "MNAR")),
+         method = factor(method, c("No missing data", "Complete case", "LOCF", "BOCF",
+                                   "Mean imputation", "Multiple imputation", "Mixed model (MMRM)"))) |>
+  group_by(mech, method) |>
+  summarise(est_mean = mean(est), lo = mean(est - 1.96 * se), hi = mean(est + 1.96 * se),
+            coverage = mean(abs(est + 6) < 1.96 * se),
+            miss_pbo = mean(miss_pbo), miss_act = mean(miss_act), .groups = "drop")
+miss_rates <- sim_summary |> distinct(mech, miss_pbo, miss_act)
+```
+
+```{r}
+#| label: fig-missing-sim
+#| fig-cap: "Six analyses of 150 simulated trials under each mechanism (true effect −6, dashed line). Point: average estimate; bar: a typical single trial's 95% CI. Percentages at right: coverage, the proportion of trials whose 95% CI contains −6."
+#| fig-width: 9
+#| fig-height: 6.5
+sim_summary |>
+  mutate(method = forcats::fct_rev(method), cov_lab = sprintf("%.0f%%", 100 * coverage)) |>
+  ggplot(aes(est_mean, method, colour = mech)) +
+  geom_vline(xintercept = -6, linetype = "dashed", colour = "grey30") +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_pointrange(aes(xmin = lo, xmax = hi, group = forcats::fct_rev(mech)),
+                  position = position_dodge(width = 0.7)) +
+  geom_text(aes(x = 1.8, label = cov_lab, group = forcats::fct_rev(mech)), size = 3.3,
+            position = position_dodge(width = 0.7), show.legend = FALSE) +
+  coord_cartesian(xlim = c(-9, 2.3)) +
+  scale_colour_manual(values = c(MCAR = "#2E7D32", MAR = "#E69F00", MNAR = "#B22222"), name = NULL) +
+  labs(x = "Estimated treatment effect (true = −6)", y = NULL) +
+  theme(legend.position = "top")
+```
+
+At visit 3 the placebo arm lost about `r sprintf("%.0f%%", 100 * miss_rates$miss_pbo[miss_rates$mech == "MNAR"])` of patients under MNAR, the active arm about `r sprintf("%.0f%%", 100 * miss_rates$miss_act[miss_rates$mech == "MNAR"])`. Reading @fig-missing-sim method by method:
+
+- **Complete case** is unbiased under MCAR, at the cost of precision. Under MAR and MNAR the placebo arm loses more of its non-improvers, so its completers look better than the arm as a whole, and the benefit is understated. Complete-case analysis assumes that the missing patients in each arm would have done, on average, like the observed patients in that arm.
+- **LOCF and BOCF** are biased towards the null even under MCAR, not because patients improve, but because the gap between the arms widens over time and the dropouts are frozen at an earlier visit, or at baseline, when the arms had separated less. Under MAR and MNAR they land nearer the truth than complete case, because their pull towards the null happens to offset the placebo arm's selective losses: luck, not validity. A "conservative" method is conservative only for one direction of one comparison; in a non-inferiority trial, bias towards the null favours the new drug.
+- **Mean imputation** has about the same bias as complete case, but treats imputed values as data, so its intervals are too narrow.
+- **Multiple imputation and the mixed model (MMRM)** are close to unbiased under MCAR and MAR, and give nearly the same answers. Under MNAR both are biased in the same way: the information that would correct them was never measured.
+
+@fig-locf illustrates why LOCF misleads for a condition that changes over time.
+
+```{r}
+#| label: fig-locf
+#| fig-cap: "A single patient who drops out at week 4. LOCF freezes the outcome at the last observed value; the true trajectory continues to change."
+#| fig-width: 7
+#| fig-height: 3.8
+set.seed(99)
+true_traj <- function(t) 50 + 8 * t - 0.5 * t^2
+obs4 <- true_traj(0:4) + rnorm(5, 0, 4)
+tibble::tibble(time = c(0:4, 4:12, 0:12),
+               value = c(obs4, rep(last(obs4), 9), true_traj(0:12) + rnorm(13, 0, 4)),
+               type = c(rep("Observed (dropout at week 4)", 5), rep("LOCF imputation", 9),
+                        rep("True trajectory (if followed)", 13))) |>
+  ggplot(aes(time, value, colour = type, linetype = type)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 4, linetype = "dotted", colour = "grey50") +
+  scale_colour_manual(values = c("#B22222", "#041E42", "#E69F00"), name = NULL) +
+  scale_linetype_manual(values = c("dashed", "solid", "solid"), name = NULL) +
+  labs(x = "Week", y = "Outcome score") +
+  theme(legend.position = "top")
+```
+
+For the meta-analyst the practical lessons are to prefer a trial's multiple-imputation or mixed-model estimate to its LOCF estimate when both are reported; to avoid mixing LOCF, BOCF and MMRM estimates without at least a sensitivity analysis by method; and to remember that neither MI nor MMRM removes the need to examine departures from MAR.
+
+### Worst and best cases {#sec-missing-bounds}
+
+For a binary outcome the missing participants can be assigned the most extreme outcomes. Consider one trial in which the outcome is an adverse event (RR < 1 favours treatment): 12 events among 55 analysed of 63 randomised to treatment, and 22 among 55 analysed of 60 controls. Because this is an illustration, we also know that 4 of the 8 treatment dropouts and 2 of the 5 control dropouts had the event.
+
+```{r}
+#| label: worst-best
+rr <- function(et, nt, ec, nc) {
+  e <- escalc("RR", ai = et, n1i = nt, ci = ec, n2i = nc)
+  x <- exp(e$yi + c(0, -1.96, 1.96) * sqrt(e$vi))
+  sprintf("%.2f (%.2f to %.2f)", x[1], x[2], x[3])
+}
+tibble::tibble(
+  Scenario = c("Truth: everyone counted", "Complete case", "Missing = no event",
+               "Worst case for treatment", "Best case for treatment"),
+  `RR (95% CI)` = c(rr(12 + 4, 63, 22 + 2, 60), rr(12, 55, 22, 55), rr(12, 63, 22, 60),
+                    rr(12 + 8, 63, 22, 60), rr(12, 63, 22 + 5, 60))) |>
+  kable(align = "lc")
+```
+
+The truth lies between the bounds, as it must. Complete case overstates the benefit, because the treatment dropouts had the event more often (4 of 8) than the treatment completers (12 of 55). Bounds are usually too wide to be informative, which is why GRADE recommends *plausible* worst cases rather than extreme ones (@sec-missing-report).
+
+## Missing summary statistics {#sec-missing-sd}
+
+Continuous outcomes need a mean and an SD (or SE) for each arm, but papers often report only means with *P* values, confidence intervals, or medians and ranges. This is missing *summary* information, not missing participants, and much of it can be recovered [@higgins_ch6].
+
+- **From a 95% confidence interval for a mean**: $SE = (\text{upper} - \text{lower})/(2 \times 1.96)$, using $t_{n-1}$ in place of 1.96 for small samples, and $SD = SE\sqrt{n}$.
+- **From a *t* statistic or exact *P* value for a difference**: $SE_{\text{diff}} = |\bar X_1 - \bar X_2|/t$, and $SD = SE_{\text{diff}}/\sqrt{1/n_1 + 1/n_2}$.
+- **When nothing can be calculated**: ask the authors; otherwise borrow an SD from other studies in the review, which performs reasonably well empirically [@furukawa2006]. For a mean difference a larger imputed SD only down-weights the study; for a standardised mean difference it shrinks the effect towards zero. If most studies lack SDs, do not impute; and always show the effect of removing the imputed studies.
+
+```{r}
+#| label: p-backcalc
+md <- 5.0; p <- 0.03; n1 <- n2 <- 40                    # "MD 5.0 points, p = 0.03, 40 per arm"
+t_val <- qt(1 - p / 2, df = n1 + n2 - 2)
+se_md <- md / t_val
+round(c(t = t_val, SE = se_md, SD = se_md / sqrt(1 / n1 + 1 / n2)), 2)
+```
+
+Only exact *P* values can be inverted; "*P* < 0.05" cannot. *P* values are rounded (0.03 could be 0.025 to 0.035), so check the sensitivity of the recovered SD. If the trial used ANCOVA or a mixed model, the recovered SD is a residual SD, smaller than the raw SD, and should not be mixed with raw SDs in a standardised mean difference.
+
+### Change scores and the unknown correlation {#sec-missing-change}
+
+To pool change from baseline, each arm needs the SD of the change, which many trials do not report:
+
+$$SD_{\text{change}} = \sqrt{SD_{\text{base}}^2 + SD_{\text{final}}^2 - 2\,r\,SD_{\text{base}}\,SD_{\text{final}}},$$
+
+where *r* is the correlation between baseline and final values, almost never reported. It can be estimated from studies that report all three SDs and borrowed for those that do not, but it is an assumption about missing data and should be varied. Consider a small trial of fluoxetine and nortriptyline in children with depression (20 per arm), reporting the Children's Depression Inventory as 28.9 (SD 8.4) → 17.9 (8.1) with fluoxetine and 28.4 (8.7) → 25.8 (8.6) with nortriptyline.
+
+```{r}
+#| label: tbl-r-sensitivity
+#| tbl-cap: "Change-score SMD for one trial, by the assumed baseline–final correlation r. The numerator (difference in mean change, 8.4 points) is the same in every row."
+sd_change <- \(sb, sf, r) sqrt(sb^2 + sf^2 - 2 * r * sb * sf)
+diff_change <- (28.9 - 17.9) - (28.4 - 25.8)
+tibble::tibble(r = c(0, 0.25, 0.5, 0.75, 0.9, 0.97)) |>
+  mutate(`SD change, fluoxetine` = sd_change(8.4, 8.1, r),
+         `SD change, nortriptyline` = sd_change(8.7, 8.6, r),
+         `Pooled SD` = sqrt((`SD change, fluoxetine`^2 + `SD change, nortriptyline`^2) / 2),
+         `Change-score SMD` = diff_change / `Pooled SD`) |>
+  kable(digits = 2, align = "ccccc")
+```
+
+With a typical *r* of 0.3 to 0.7 the SMD is about 0.8 to 1.3; at *r* = 0.97 it is about 4. When the trial's ANCOVA estimate is available, use it. For a mean difference, change scores and final values can be pooled together and final values need no *r*; for an SMD they should not be mixed, because change-score SDs are smaller and inflate the SMD.
+
+### Medians, quartiles and ranges {#sec-missing-median}
+
+If the outcome is roughly normal, quartiles and extremes carry information about the mean and SD. In a normal distribution the interquartile range spans 1.35 SD, so $SD \approx IQR/1.35$ in large samples. The range depends on sample size: in a sample of 10 it spans about 3 SD, in a sample of 1000 about 6.5. @hozo2005 proposed the first formulas; @wan2014 replaced fixed divisors with ones that change with *n*; @luo2018 improved the estimate of the mean.
+
+```{r}
+#| label: tbl-wan
+#| tbl-cap: "Mean and SD estimated from quartiles (Wan et al.) for three hypothetical studies of 6-minute walk distance (m)."
+eta    <- \(n) 2 * qnorm((0.75 * n - 0.125) / (n + 0.25))     # expected IQR of n standard normals
+wan_s2 <- \(q1, m, q3, n) c(mean = (q1 + m + q3) / 3, sd = (q3 - q1) / eta(n))
+tibble::tribble(~study, ~n, ~q1, ~med, ~q3,
+                "Study 1", 45, 285, 320, 360,
+                "Study 2", 112, 260, 298, 345,
+                "Study 3", 28, 300, 335, 375) |>
+  mutate(`η(n)` = eta(n), est = pmap(list(q1, med, q3, n), wan_s2),
+         `Estimated mean` = map_dbl(est, "mean"), `Estimated SD` = map_dbl(est, "sd")) |>
+  select(-est) |>
+  kable(digits = 2)
+```
+
+The *Cochrane Handbook* adds cautions [@higgins_ch6]. A paper that reports a median and IQR is often signalling a skewed outcome (length of stay, costs, biomarkers), for which these formulas may mislead; ranges are unstable and should generally not be used to estimate SDs. Check skewness, for example with Bowley's coefficient $(Q_1 + Q_3 - 2\,\text{median})/IQR$, use the conversions for a minority of studies, and show the effect of omitting them. The `metamedian` package implements these and more flexible quantile-based estimators and pools the result with `metafor` [@mcgrath2024metamedian]:
+
+```{r}
+#| label: metamedian
+#| eval: !expr requireNamespace("metamedian", quietly = TRUE)
+library(metamedian)     # dat.age: 51 COVID-19 studies, age of non-survivors vs survivors
+set.seed(629)
+fits <- list(
+  `Means only (22 studies)` = rma(measure = "MD", data = dat.age, m1i = mean.g1, sd1i = sd.g1, n1i = n.g1,
+                                  m2i = mean.g2, sd2i = sd.g2, n2i = n.g2),
+  `Hozo / Wan / Bland`  = metamean(dat.age, mean_method = "hozo/wan/bland"),
+  `Luo mean, Wan SD`    = metamean(dat.age, mean_method = "luo", sd_method = "wan"),
+  `Quantile estimation` = metamean(dat.age, mean_method = "qe", nboot = 100))
+imap_dfr(fits, \(f, nm) tibble::tibble(Method = nm, k = f$k,
+  `Age difference, years (95% CI)` = sprintf("%.1f (%.1f to %.1f)", f$b, f$ci.lb, f$ci.ub))) |>
+  kable()
+```
+
+In this example, 29 of the 51 studies reported only medians and IQRs. Converting them lets all 51 be pooled; whether leaving them out matters cannot be known until they are converted.
+
+## Binary outcomes: the informative missingness odds ratio {#sec-missing-imor}
+
+For binary outcomes, a sensitivity analysis that works with aggregate data is the **informative missingness odds ratio** (IMOR) [@white2008imor; @higgins2008missing]. Within one arm, it compares the odds of the outcome among the missing with the odds among the observed:
+
+$$IMOR = \frac{\text{odds of success among the missing}}{\text{odds of success among the observed}} .$$
+
+IMOR = 1 is complete-case analysis; IMOR < 1 means the missing did worse; IMOR = 0 means every missing participant failed; and IMOR → ∞ means every missing participant succeeded. IMOR cannot be estimated from the data; it is a sensitivity parameter chosen by clinical judgement. For example, if an arm has 40 improved, 20 not improved and 40 missing (odds 2), and a clinician thinks that 10 of the 40 missing would have improved (odds 1/3), the IMOR is 1/6.
+
+### The haloperidol meta-analysis {#sec-missing-haloperidol}
+
+Seventeen placebo-controlled trials of haloperidol in schizophrenia, with clinical improvement as the outcome (RR > 1 favours haloperidol), are a standard worked example for missing binary outcomes [@higgins2008missing]. Two trials, Beasley 1996 and Selman 1976, lost many patients, more on placebo; and in schizophrenia trials, patients who leave are plausibly those not improving.
+
+```{r}
+#| label: haloperidol-data
+haloperidol <- tibble::tribble(   # improved, not improved, missing; haloperidol (H) and placebo (P)
+  ~study, ~rH, ~fH, ~mH, ~rP, ~fP, ~mP,
+  "Arvanitis 1997", 25, 25, 2, 18, 33, 0,   "Beasley 1996", 29, 18, 22, 20, 14, 34,
+  "Bechelli 1983", 12, 17, 1,  2, 28, 1,    "Borison 1992",  3,  9,  0,  0, 12,  0,
+  "Chouinard 1993", 10, 11, 0, 3, 19, 0,    "Durost 1964",  11,  8,  0,  1, 14,  0,
+  "Garry 1962",  7, 18, 1,  4, 21, 1,       "Howard 1974",   8,  9,  0,  3, 10,  0,
+  "Marder 1994", 19, 45, 2, 14, 50, 2,      "Nishikawa 1982", 1, 9,  0,  0, 10,  0,
+  "Nishikawa 1984", 11, 23, 3, 0, 13, 0,    "Reschke 1974", 20,  9,  0,  2,  9,  0,
+  "Selman 1976", 17,  1, 11, 7,  4, 18,     "Serafetinides 1972", 4, 10, 0, 0, 13, 1,
+  "Simpson 1967",  2, 14, 0, 0,  7, 1,      "Spencer 1992", 11,  1,  0,  1, 11,  0,
+  "Vichaiya 1971", 9, 20, 1, 0, 29, 1)
+aca <- rma(measure = "RR", ai = rH, bi = fH, ci = rP, di = fP, data = haloperidol,
+           method = "EE", add = 0.5, to = "only0")          # complete case, common effect
+fmt_rr <- \(f) sprintf("%.2f (%.2f to %.2f)", exp(f$b[1]), exp(f$ci.lb), exp(f$ci.ub))
+haloperidol |>
+  mutate(Haloperidol = sprintf("%d/%d (%d)", rH, rH + fH, mH),
+         Placebo = sprintf("%d/%d (%d)", rP, rP + fP, mP),
+         `Complete-case weight` = sprintf("%.0f%%", weights(aca))) |>
+  select(Study = study, Haloperidol, Placebo, `Complete-case weight`) |>
+  kable(align = "lccc", caption = "Haloperidol vs placebo: improved / analysed (missing), and each trial's weight in the complete-case meta-analysis.")
+```
+
+The complete-case pooled RR is `r fmt_rr(aca)`. Beasley and Selman together carry `r sprintf("%.0f%%", sum(weights(aca)[c(2, 13)]))` of the weight.
+
+### Applying the IMOR {#sec-missing-imor-method}
+
+For each arm of each study: compute the observed risk *p* among the *n* analysed and the proportion missing π; convert the chosen IMOR into a risk among the missing, $p_m = IMOR \cdot p/(IMOR \cdot p + 1 - p)$; and compute the risk for everyone randomised, $p^* = (1-\pi)p + \pi p_m$. The variance of $p^*$, by the delta method, has terms for sampling error in *p*, sampling error in π (zero when IMOR = 1), and, if the IMOR is uncertain, uncertainty in the IMOR itself. The adjusted log RRs are then pooled as usual. Adding guessed events to the 2×2 table and analysing them as if observed is wrong: trials with many missing participants would then look *more* precise, when they are less certain.
+
+```{r}
+#| label: imor-functions
+adj_arm <- function(r, f, m, imor, sd_log = 0, cc = 0) {    # one arm (Higgins, White & Wood 2008)
+  N  <- r + f + m; pi <- m / N                               # randomised; proportion missing
+  n  <- r + f + 2 * cc; p <- (r + cc) / n                    # analysed; observed risk
+  pm <- imor * p / (imor * p + 1 - p)                        # risk among the missing
+  ps <- (1 - pi) * p + pi * pm                               # risk among everyone randomised
+  dp <- (1 - pi) + pi * imor / (imor * p + 1 - p)^2          # d ps / d p
+  v  <- dp^2 * p * (1 - p) / n +                             # 1. sampling error in p
+        (pm - p)^2 * pi * (1 - pi) / N +                     # 2. sampling error in pi
+        (pi * pm * (1 - pm))^2 * sd_log^2                    # 3. uncertainty in log IMOR
+  tibble::tibble(ps, v)
+}
+imor_ma <- function(d, imorH, imorP = imorH, sd_log = 0) {   # pooled log RR, common effect
+  cc <- ifelse(with(d, rH * fH * rP * fP) == 0, 0.5, 0)
+  h  <- with(d, adj_arm(rH, fH, mH, imorH, sd_log, cc))
+  pl <- with(d, adj_arm(rP, fP, mP, imorP, sd_log, cc))
+  rma(yi = log(h$ps / pl$ps), vi = h$v / h$ps^2 + pl$v / pl$ps^2, method = "EE")
+}
+scen <- list(`Complete case (IMOR = 1)` = imor_ma(haloperidol, 1),
+             `Missing did worse (IMOR = 0.5)` = imor_ma(haloperidol, 0.5),
+             `All missing failed (IMOR = 0)` = imor_ma(haloperidol, 0),
+             `Missing did better (IMOR = 2)` = imor_ma(haloperidol, 2),
+             `Worst case for haloperidol` = imor_ma(haloperidol, 0, 1e6),
+             `Best case for haloperidol` = imor_ma(haloperidol, 1e6, 0))
+imap_dfr(scen, \(f, nm) tibble::tibble(Assumption = nm, `RR (95% CI)` = fmt_rr(f),
+                                       `Weight: Beasley` = sprintf("%.0f%%", weights(f)[2]),
+                                       `Weight: Selman` = sprintf("%.0f%%", weights(f)[13]))) |>
+  kable(align = "lccc", caption = "IMOR-adjusted meta-analyses of haloperidol vs placebo.")
+```
+
+Assuming the missing did *worse* makes haloperidol look better, not worse, because more patients were missing from the placebo arms of the two dominant trials. Adjustment changes each trial's variance as well as its estimate, so the weights shift: when the missing are assumed to have done worse, the two trials with most missing data lose weight. Only the worst case for haloperidol, every missing haloperidol patient failing and every missing placebo patient improving, removes the benefit, and no clinician would find that credible. The `metamiss()` function of the `metasens` package gives the same results and IMOR-adjusted forest plots:
+
+```{r}
+#| label: metamiss
+#| eval: !expr requireNamespace("metasens", quietly = TRUE)
+mb <- meta::metabin(rH, rH + fH, rP, rP + fP, data = haloperidol, studlab = study,
+                    sm = "RR", method = "Inverse", common = TRUE, random = FALSE)
+mm <- metasens::metamiss(mb, miss.e = mH, miss.c = mP, IMOR.e = 0.5, IMOR.c = 0.5)
+sprintf("%.2f (%.2f to %.2f)", exp(mm$TE.common), exp(mm$lower.common), exp(mm$upper.common))
+```
+
+### Tipping points and uncertain IMORs {#sec-missing-tipping}
+
+Patients may leave the two arms for different reasons, so the IMOR can differ by arm. @fig-tipping maps the pooled RR over a grid of IMORs for each arm and marks where the 95% CI first includes 1: a **tipping-point analysis**.
+
+```{r}
+#| label: fig-tipping
+#| fig-cap: "Pooled RR over IMORs from 0.05 to 20 in each arm. Inside the dashed contour (top left) the 95% CI includes 1. The diamond marks complete-case analysis."
+#| fig-width: 6.5
+#| fig-height: 5.5
+imor_brk <- c(0.05, 0.1, 0.25, 0.5, 1, 2, 4, 10, 20)
+grid_df <- expand.grid(dH = seq(-3, 3, by = 0.2), dP = seq(-3, 3, by = 0.2)) |>
+  mutate(fit = map2(dH, dP, \(a, b) imor_ma(haloperidol, exp(a), exp(b))),
+         RR = map_dbl(fit, \(f) exp(f$b[1])), lo = map_dbl(fit, \(f) exp(f$ci.lb))) |>
+  select(-fit)
+ggplot(grid_df, aes(dH, dP)) +
+  geom_raster(aes(fill = RR)) +
+  geom_contour(aes(z = lo), breaks = 1, colour = "white", linewidth = 1.2, linetype = "dashed") +
+  annotate("point", x = 0, y = 0, shape = 18, size = 5, colour = "white") +
+  scale_fill_viridis_c(name = "Pooled RR", trans = "log", breaks = c(1, 1.25, 1.5, 2)) +
+  scale_x_continuous(breaks = log(imor_brk), labels = imor_brk) +
+  scale_y_continuous(breaks = log(imor_brk), labels = imor_brk) +
+  labs(x = "IMOR, haloperidol arm (log scale)", y = "IMOR, placebo arm (log scale)") +
+  coord_fixed()
+```
+
+Significance is lost only in the top-left corner, where missing haloperidol patients did much worse and missing placebo patients much better than the observed. Whether that is plausible is a clinical question, which is the point: the analysis converts a vague worry about missing data into a specific assumption that can be judged.
+
+Rather than a single IMOR, our belief can be described by a distribution. Suppose, for these trials, a log IMOR centred on log(0.7) with SD 0.35: missing patients probably did somewhat worse than those observed, but not all failed. The uncertainty can enter analytically, through the variance term above, or by simulation, drawing an IMOR for each arm, re-running the meta-analysis, and pooling the results.
+
+```{r}
+#| label: tbl-imor-uncertain
+#| tbl-cap: "Haloperidol vs placebo with an uncertain IMOR (log IMOR ~ N(−0.35, 0.35²) in each arm)."
+set.seed(629)
+draws <- map_dbl(1:2000, \(i) {
+  f <- imor_ma(haloperidol, exp(rnorm(1, -0.35, 0.35)), exp(rnorm(1, -0.35, 0.35)))
+  rnorm(1, f$b[1], f$se)
+})
+an <- imor_ma(haloperidol, exp(-0.35), sd_log = 0.35)
+tibble::tibble(Analysis = c("Complete case", "Uncertain IMOR, analytic", "Uncertain IMOR, simulation"),
+               `Pooled RR (95% interval)` = c(fmt_rr(aca), fmt_rr(an),
+                 sprintf("%.2f (%.2f to %.2f)", exp(median(draws)), exp(quantile(draws, 0.025)),
+                         exp(quantile(draws, 0.975)))),
+               `Weight: Beasley` = sprintf("%.0f%%", c(weights(aca)[2], weights(an)[2], NA))) |>
+  mutate(`Weight: Beasley` = replace(`Weight: Beasley`, 3, "")) |>
+  kable(align = "lcc")
+```
+
+Uncertainty about the missing data widens the interval; complete-case analysis pretends that uncertainty is zero.
+
+## What reviewers should do {#sec-missing-report}
+
+The *Cochrane Handbook* recommends contacting investigators for missing data, stating the assumptions behind whatever method is used, assessing risk of bias due to missing outcome data, running sensitivity analyses over reasonable changes in those assumptions, and discussing the potential impact of missing data on the findings [@deeks_ch10]. Single imputation treated as observed data is not recommended; complete-case analysis is acceptable as a starting point; methods that allow for the uncertainty (multiple imputation, IMOR with its variance) are preferred.
+
+For each arm of each study, extract the number randomised, the number analysed and at what time, the number missing and the reasons, the method used to handle missing data, and whether the primary analysis was intention-to-treat. The CONSORT flow diagram is the primary source, and RoB 2 domain 3 is judged for each outcome.
+
+**GRADE guidance 17** [@guyatt2017grade17] starts from the complete-case meta-analysis and re-analyses under plausible worst-case assumptions: for binary outcomes, that participants with missing data in the intervention arms had higher event rates than those followed, by factors such as 1.5 to 5; for continuous outcomes, imputed means taken from other studies in the review. If the conclusion is robust to the most extreme plausible assumptions, do not rate down for risk of bias; if it is not, rate down. Applied to 100 meta-analyses with a significant result, plausible assumptions of this kind moved 6% to 22% across the null [@kahale2020missing].
+
+There is no sensible threshold for an acceptable proportion missing: the impact depends on the event rate and on how different the missing are, not only on how many there are. If 900 of 1000 patients are followed with 2% mortality and the 100 missing had 20% mortality, the true mortality is 3.8%, nearly double what was observed.
+
+## Key points {.unnumbered}
+
+1. Missing data are the rule. Distinguish missing studies, outcomes, summary statistics, participants and study-level data; each has its own tools.
+2. MCAR, MAR and MNAR describe how missingness relates to the data; MAR cannot be verified, and MNAR is often plausible in clinical trials.
+3. Complete-case analysis assumes the missing resemble the observed in each arm; LOCF and BOCF make implausible assumptions and can bias in either direction; multiple imputation and mixed models are valid under MAR but not MNAR.
+4. Missing SDs can often be recovered from intervals, exact *P* values or quartiles; change-score SDs depend on an unknown correlation, which should be varied.
+5. The IMOR framework turns assumptions about missing participants into explicit sensitivity analyses, including different assumptions by arm, tipping points and uncertain IMORs.
+6. Extract numbers randomised, analysed and missing, with reasons, per arm; judge RoB 2 domain 3; and follow GRADE guidance 17.
+
+## Exercises {.unnumbered}
+
+1. In `missing-sim`, make dropout depend on improvement in the *active* arm only (for example, side effects among responders). How does the direction of the complete-case bias change?
+2. Recompute the change-score SMD of @tbl-r-sensitivity with *r* = 0.6 for one arm and 0.9 for the other.
+3. Using `imor_ma()`, find the smallest common IMOR (the same in both arms) at which the haloperidol result loses significance, if any.
+4. Re-run the uncertain-IMOR analysis with SD 0.7 for log IMOR. What happens to the weight of Beasley 1996?
+5. For a meta-analysis you know, extract the numbers randomised, analysed and missing per arm, and apply the GRADE 17 plausible worst case with a relative event rate of 2 among the missing.
+
+## Further reading {.unnumbered}
+
+- @little2012nrc on preventing and treating missing data in trials.
+- @mavridis2020missing and @white2008imor on IMOR and related methods; @higgins2008missing for the haloperidol example.
+- @guyatt2017grade17 for GRADE guidance on missing participant data.
+- @higgins_ch6, Section 6.5.2, on recovering summary statistics; @wan2014 and @mcgrath2024metamedian on medians and quartiles.

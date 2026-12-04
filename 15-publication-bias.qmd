@@ -1,0 +1,442 @@
+# Publication Bias {#sec-pubbias}
+
+```{r}
+#| label: setup-ch15
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(purrr)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- explain how publication and related reporting biases arise, and why they distort meta-analyses;
+- draw and interpret a funnel plot, choose an appropriate asymmetry test, and recognise causes of asymmetry other than publication bias;
+- apply trim-and-fill, PET-PEESE and a step-function selection model, and explain what each assumes;
+- use the distribution of significant *P* values (p-curve, p-uniform) to test for evidential value and estimate a corrected effect;
+- ask how much selection would be needed to explain away a result;
+- explain what robust Bayesian meta-analysis adds, and combine several methods into a sensitivity analysis.
+
+**R packages:** `dplyr`, `tidyr`, `purrr`, `ggplot2`, `metafor`, `knitr`; `puniform`, `zcurve`, `PublicationBias` and `RoBMA` for code that runs where they are installed.
+:::
+
+@sec-missing dealt with participants missing from studies. This chapter deals with studies missing from the literature. When the chance that a study is published depends on its result, the published studies are a biased sample, and a meta-analysis of them is biased however well it is done. No statistical method can recover data that were never released, so the first defence is searching (@sec-search): registers, regulatory documents and clinical study reports. The methods in this chapter detect the signature of missing studies and estimate how much they might matter.
+
+## The problem {#sec-pubbias-problem}
+
+Several related biases push in the same direction. **Publication bias**: studies with significant or "positive" results are more likely to be published at all. **Time-lag bias**: positive studies are published faster, so early meta-analyses over-represent them. **Language and location bias**: negative results are more often published in non-English journals or the grey literature. **Selective outcome reporting**: studies are published, but unfavourable outcomes are omitted (RoB 2 domain 5). All of them make the published literature look more favourable than the evidence.
+
+```{r}
+#| label: fig-pub-mechanism
+#| fig-cap: "Two hundred simulated studies of a small true effect (log OR 0.15, dashed green line). Significant studies are published with probability 0.95, others with probability 0.30. Left: all studies, with the unpublished in red. Right: the published studies alone, whose mean (red line) overstates the truth."
+#| fig-width: 10
+#| fig-height: 4
+#| out-width: "100%"
+set.seed(1)
+n_st <- 200; true_effect <- 0.15
+study_se <- runif(n_st, 0.05, 0.40)
+observed <- rnorm(n_st, true_effect, study_se)
+p_value  <- 2 * pnorm(-abs(observed / study_se))
+published <- rbinom(n_st, 1, ifelse(p_value < 0.05, 0.95, 0.30)) == 1
+df_pub <- tibble::tibble(observed, study_se, status = ifelse(published, "Published", "Unpublished"))
+p1 <- ggplot(df_pub, aes(observed, 1 / study_se, colour = status)) +
+  geom_point(alpha = 0.7) +
+  geom_vline(xintercept = true_effect, colour = "#2E7D32", linetype = "dashed") +
+  scale_colour_manual(values = c(Published = "#041E42", Unpublished = "#B22222"), name = NULL) +
+  labs(x = "Observed log OR", y = "Precision (1/SE)", title = "All 200 studies") +
+  theme(legend.position = "bottom")
+p2 <- ggplot(filter(df_pub, status == "Published"), aes(observed, 1 / study_se)) +
+  geom_point(colour = "#041E42", alpha = 0.7) +
+  geom_vline(xintercept = true_effect, colour = "#2E7D32", linetype = "dashed") +
+  geom_vline(xintercept = mean(observed[published]), colour = "#B22222") +
+  labs(x = "Observed log OR", y = NULL, title = "Published studies only")
+patchwork::wrap_plots(p1, p2)
+```
+
+### How large is it? {#sec-pubbias-scale}
+
+The clearest evidence comes from comparisons of published literatures with complete regulatory records. @turner2008 obtained the US Food and Drug Administration reviews of 74 registered trials of 12 antidepressants. Of the 38 trials the FDA judged positive, 37 were published. Of the 36 judged negative or questionable, 22 were not published, 11 were published in a way that conveyed a positive result, and only 3 were published as not positive. In the journals, 94% of the trials appeared positive; in the FDA's analysis, 51% were. The published literature overstated the standardised mean difference by 32% on average (0.41 against 0.31), from 11% to 69% for individual drugs.
+
+Other cases show the consequences for decisions.
+
+- **Rosiglitazone.** A Cochrane review of the 18 published trials in 2007 could say nothing about cardiovascular safety. Two months later, a meta-analysis of 42 trials, 26 of them unpublished and obtained from the manufacturer's register, reported an increase in myocardial infarction, OR 1.43 (95% CI 1.03 to 1.98) [@nissen2007]. The analysis was debated (@sec-models-zero), but the debate was possible only because the unpublished data had become available.
+- **Reboxetine.** When the manufacturer's unpublished data were obtained, data from 74% of the patients in the trials had never been published. The published trial suggested a large benefit; with all trials the benefit was small and uncertain, and more patients on reboxetine than on placebo withdrew because of adverse events [@eyding2010]. The published record overstated benefit and hid harm.
+- **Oseltamivir.** Reviewers who obtained the full clinical study reports found that the drug shortened symptoms in adults by less than a day but did not reduce hospital admissions, a less favourable picture than the published trials had supported for national stockpiling [@jefferson2014].
+
+Of 677 completed trials registered in ClinicalTrials.gov between 2000 and 2007, only 46% had been published in a journal [@ross2009pub]. Even published trials are incompletely reported: information is lost at every step from protocol and clinical study report to journal article [@chan2014waste], and Chalmers and Glasziou estimated that, through poor design, non-publication and poor reporting, up to 85% of research investment is wasted [@chalmers2009waste]. The **ROB-ME** tool assesses the risk of bias due to missing evidence in a synthesis [@page2023robme].
+
+## Detecting small-study effects {#sec-pubbias-detect}
+
+### The funnel plot {#sec-pubbias-funnel}
+
+A **funnel plot** shows each study's effect against its precision (usually its standard error, plotted with the most precise studies at the top). Without bias, small studies scatter widely and symmetrically around the pooled effect, large studies narrowly, forming an inverted funnel. If small studies with unfavourable results are missing, one corner of the funnel is empty.
+
+```{r}
+#| label: fig-funnel-theory
+#| fig-cap: "Simulated funnel plots of 30 studies with a true effect of 0.3. Left: all studies. Right: small studies (SE > 0.25) with negative results suppressed. Red line: inverse-variance pooled estimate."
+#| fig-width: 10
+#| fig-height: 4
+#| out-width: "100%"
+set.seed(42)
+se_f <- runif(30, 0.05, 0.50)
+y_f  <- rnorm(30, 0.3, se_f)
+fun_df <- bind_rows(tibble::tibble(y = y_f, se = se_f, data = "No bias"),
+                    tibble::tibble(y = y_f, se = se_f, data = "Small negative studies missing") |>
+                      filter(!(y < 0 & se > 0.25)))
+pools <- fun_df |> summarise(.by = data, pool = weighted.mean(y, 1 / se^2))
+cones <- pools |> crossing(se = seq(0, 0.5, length.out = 50)) |>
+  mutate(lo = pool - 1.96 * se, hi = pool + 1.96 * se)
+ggplot(fun_df, aes(y, se)) +
+  geom_line(data = cones, aes(lo, se), linetype = "dashed", colour = "grey60") +
+  geom_line(data = cones, aes(hi, se), linetype = "dashed", colour = "grey60") +
+  geom_point(colour = "#041E42", size = 2) +
+  geom_vline(data = pools, aes(xintercept = pool), colour = "#B22222") +
+  geom_vline(xintercept = 0, linetype = "dotted") +
+  facet_wrap(~ data) +
+  scale_y_reverse() +
+  labs(x = "Effect size", y = "Standard error")
+```
+
+Funnel plots need care. With fewer than about 10 studies they are uninterpretable [@sterne2011]. And asymmetry shows only that smaller studies report different effects, a **small-study effect**; publication bias is one cause, but others include genuine differences (small trials often enrol higher-risk patients or deliver the intervention more intensively), poorer methods in small trials, artefacts of the effect measure, and chance. Contour-enhanced funnel plots, which shade the regions of statistical significance, help distinguish asymmetry caused by missing non-significant studies from other causes.
+
+### Tests for asymmetry {#sec-pubbias-tests}
+
+**Egger's test** regresses the standardised effect on precision (equivalently, the effect on its standard error); an intercept away from zero indicates asymmetry. Because the tests have little power, a threshold of *P* < 0.10 is often used. For odds ratios, Egger's test has inflated false-positive rates, because the log odds ratio and its standard error are correlated; **Peters' test**, which regresses the effect on the inverse of the total sample size, and Harbord's test are preferred for binary outcomes. Begg's rank correlation test has lower power.
+
+```{r}
+#| label: bcg-asym
+bcg   <- escalc("RR", ai = tpos, n1i = tpos + tneg, ci = cpos, n2i = cpos + cneg, data = dat.bcg)
+m_bcg <- rma(yi, vi, data = bcg, method = "REML")
+eg <- regtest(m_bcg, model = "lm", predictor = "sei")      # Egger
+bg <- ranktest(m_bcg)                                      # Begg
+pt <- regtest(m_bcg, model = "lm", predictor = "ninv")     # Peters: effect on 1/n
+pt_wrong <- regtest(m_bcg, model = "lm", predictor = "ni") # a common error: effect on n
+round(c(Egger = eg$pval, Begg = bg$pval, Peters = pt$pval, `Peters on n (wrong)` = pt_wrong$pval), 3)
+```
+
+The three tests agree that the 13 BCG trials show no detectable asymmetry. Regressing on *n* rather than 1/*n* gives a spurious signal: the trials range from 262 to more than 176 000 participants, and on the *n* scale the single huge trial acts as a lever. "No asymmetry" is not "no bias": with 13 heterogeneous trials (I² over 90%, largely explained by latitude, @sec-hetero-metareg) these tests have little power, and heterogeneity can create or hide asymmetry on its own.
+
+### Trim-and-fill {#sec-pubbias-trimfill}
+
+**Trim-and-fill** estimates how many studies are missing from the sparse side of the funnel, imputes their mirror images, and recomputes the pooled estimate [@duval2000].
+
+```{r}
+#| label: fig-trimfill
+#| fig-cap: "Trim-and-fill applied to the BCG trials. Filled points would be imputed studies."
+#| fig-width: 7
+#| fig-height: 4.5
+tf <- trimfill(m_bcg)
+funnel(tf, xlab = "Log risk ratio (BCG vs control)")
+```
+
+Here trim-and-fill imputes `r tf$k0` missing `r ifelse(tf$k0 == 1, "study", "studies")`, and the RR moves from `r sprintf("%.2f", exp(m_bcg$b[1]))` to `r sprintf("%.2f (%.2f to %.2f)", exp(tf$b[1]), exp(tf$ci.lb), exp(tf$ci.ub))`. Trim-and-fill is easy to explain but is a sensitivity analysis, not a correction: it assumes that the asymmetry is entirely due to missing studies and that those studies mirror the observed ones. It is misleading when heterogeneity causes the asymmetry, and in simulations it usually corrects too little [@carter2019].
+
+## Correcting for small-study effects: PET-PEESE {#sec-pubbias-petpeese}
+
+PET-PEESE treats the small-study pattern as a regression and extrapolates it to a study of infinite size [@stanley2014]. The **precision-effect test** (PET) fits a weighted meta-regression of each study's effect on its standard error:
+
+$$\hat\theta_i = \beta_0 + \beta_1 SE_i .$$
+
+The slope β₁ is the small-study effect (essentially Egger's test). The intercept β₀ is the predicted effect of a study with SE = 0, which would always be published and has no small-study quirks: the effect with the small-study pattern removed. When there is a true effect, a straight line over-corrects, so the **precision-effect estimate with standard error** (PEESE) uses $SE_i^2$ instead. The conventional two-step rule reports the PEESE intercept if the PET intercept differs significantly from zero, and the PET intercept otherwise.
+
+```{r}
+#| label: pet-peese
+set.seed(42)
+se_i <- runif(25, 0.08, 0.45)
+yi   <- rnorm(25, 0.20, se_i)                      # true effect 0.20
+pub  <- !(yi < 0.05 & se_i > 0.25)                 # small, disappointing trials stay in the drawer
+d_pp <- tibble::tibble(yi = yi[pub], sei = se_i[pub], vi = sei^2)
+m_naive <- rma(yi, vi, data = d_pp)
+m_pet   <- rma(yi, vi, mods = ~ sei, data = d_pp)
+m_peese <- rma(yi, vi, mods = ~ vi, data = d_pp)
+p_pet   <- coef(summary(m_pet))["intrcpt", "pval"]
+```
+
+```{r}
+#| label: fig-pet-peese
+#| fig-cap: "PET (red, straight line in SE) and PEESE (orange, curve in SE²) fitted to the published trials and extrapolated to SE = 0. Green dashed: the true effect (0.20); grey dotted: naive pooled estimate."
+#| fig-width: 7.5
+#| fig-height: 4.2
+b_pet <- coef(m_pet); b_peese <- coef(m_peese)
+ggplot(d_pp, aes(sei, yi)) +
+  geom_function(fun = \(x) b_pet[1] + b_pet[2] * x, xlim = c(0, 0.45), colour = "#B22222", linewidth = 1) +
+  geom_function(fun = \(x) b_peese[1] + b_peese[2] * x^2, xlim = c(0, 0.45), colour = "#E69F00", linewidth = 1) +
+  geom_hline(yintercept = 0.20, colour = "#2E7D32", linetype = "dashed") +
+  geom_hline(yintercept = m_naive$b[1], colour = "grey50", linetype = "dotted") +
+  geom_point(colour = "#041E42", size = 2.3) +
+  annotate("point", x = 0, y = c(b_pet[1], b_peese[1]), size = 3.5, colour = c("#B22222", "#E69F00")) +
+  labs(x = "Standard error (larger = smaller study)", y = "Observed effect")
+```
+
+Of 25 trials, `r nrow(d_pp)` were published, and the naive pooled estimate, `r sprintf("%.2f", m_naive$b[1])`, overstates the truth by `r round(100 * (m_naive$b[1] / 0.20 - 1))`%. The PET slope is `r sprintf("%.2f", b_pet[2])`, a clear small-study effect. The PET intercept, `r sprintf("%.2f", b_pet[1])` (*P* = `r sprintf("%.2f", p_pet)`), is not significantly different from zero, so the two-step rule would report it and conclude that the data are consistent with no effect. That is wrong here; the PEESE intercept, `r sprintf("%.2f", b_peese[1])`, is close to the truth. With few studies PET has little power, and its straight line over-corrects when a real effect exists. PET-PEESE is a sensitivity analysis, not an oracle, and like every funnel-based method it cannot tell publication bias from other causes of small-study effects.
+
+## Two simulated literatures {#sec-pubbias-lits}
+
+PET-PEESE was tested above on a small literature. To test the remaining methods we need larger literatures whose truth we know. Each of the two below runs 150 trials with 15 to 120 patients per arm; the outcome is a standardised mean difference with true value 0.30 in one literature and 0 in the other, with slight heterogeneity. Every trial significant in favour of treatment is published, and 15% of the rest: a non-significant trial is about 6.7 times less likely to be published.
+
+```{r}
+#| label: lit-sim
+make_lit <- function(delta, k_all = 150, seed = 629) {
+  set.seed(seed)
+  n     <- round(runif(k_all, 15, 120))                    # patients per arm
+  sei   <- sqrt(2 / n)                                     # approximate SE of an SMD
+  theta <- delta + rnorm(k_all, 0, 0.05)                   # each trial's true effect
+  yi    <- rnorm(k_all, theta, sei)
+  p     <- 2 * pnorm(-abs(yi / sei))
+  sig   <- p < 0.05 & yi > 0
+  keep  <- sample(which(!sig), round(0.15 * sum(!sig)))    # 15% of the rest are published
+  all   <- data.frame(yi, sei, vi = sei^2, z = yi / sei, p, theta,
+                      published = sig | seq_len(k_all) %in% keep)
+  structure(all[all$published, ], all = all)
+}
+lit  <- make_lit(0.30)
+lit0 <- make_lit(0)
+naive  <- rma(yi, vi, data = lit)
+naive0 <- rma(yi, vi, data = lit0)
+```
+
+Of the trials with a true SMD of 0.30, `r nrow(lit)` are published, and the naive pooled estimate is `r sprintf("%.2f", naive$b[1])`, about `r round(100 * (naive$b[1] / 0.30 - 1))`% too high. With no true effect, only `r nrow(lit0)` trials are published and the naive estimate is `r sprintf("%.2f", naive0$b[1])`: with no effect, few trials reach significance, so selection removes most of the evidence rather than creating a large false effect.
+
+## Selection models {#sec-pubbias-selection}
+
+Funnel-plot methods see only a pattern. A **selection model** writes down a model of the publication process, the probability $w(p)$ that a study with *P* value *p* is published, and estimates it together with the pooled effect [@vevea1995]:
+
+$$L(\mu, \tau^2, w) = \prod_{i=1}^k \frac{f(y_i \mid \mu, \tau^2)\, w(p_i)}{\int f(y \mid \mu, \tau^2)\, w(p(y))\, dy} .$$
+
+The denominator, the probability that any study is published, normalises the likelihood for the selected sample. In the step-function model of Vevea and Hedges, one-sided *P* values are divided into bands (for example 0 to 0.025, 0.025 to 0.05, 0.05 to 0.10, 0.10 to 0.50, 0.50 to 1); the first band has weight 1 and the others are estimated. A one-sided *P* of 0.025 is a two-sided *P* of 0.05 in the favourable direction. `metafor` fits these models with `selmodel()`; `weightr` is an alternative.
+
+```{r}
+#| label: selmodel
+m_ml <- rma(yi, vi, data = lit, method = "ML")
+p_one <- pnorm(lit$yi / lit$sei, lower.tail = FALSE)            # one-sided P values
+table(cut(p_one, c(0, 0.025, 0.05, 0.10, 0.50, 1)))               # published studies per band
+sel  <- selmodel(m_ml, type = "stepfun", steps = c(0.025, 0.05, 0.10, 0.50))
+sel3 <- selmodel(m_ml, type = "stepfun", steps = 0.025)           # one cut-point: "3PSM"
+tibble::tibble(Model = c("Naive (ML)", "Step function, four cut-points", "Step function, one cut-point (3PSM)"),
+               `Pooled SMD (95% CI)` = sprintf("%.2f (%.2f to %.2f)",
+                                               c(m_ml$b[1], sel$b[1], sel3$b[1]),
+                                               c(m_ml$ci.lb, sel$ci.lb, sel3$ci.lb),
+                                               c(m_ml$ci.ub, sel$ci.ub, sel3$ci.ub)),
+               `Relative publication weights` = c("", paste(sprintf("%.2f", sel$delta), collapse = ", "),
+                                                  paste(sprintf("%.2f", sel3$delta), collapse = ", ")),
+               `LRT for selection, P` = c("", format.pval(sel$LRTp, digits = 2, eps = 0.001),
+                                          format.pval(sel3$LRTp, digits = 2, eps = 0.001))) |>
+  kable(align = "lccc")
+```
+
+Allowing for selection moves the estimate from `r sprintf("%.2f", m_ml$b[1])` towards the truth of 0.30, and the estimated weights recover the selection built into the simulation: studies that were not significant were published about `r sprintf("%.2f", sel3$delta[2])` times as often as significant ones (the true value is 0.15). The bands between 0.025 and 0.50 contain only a handful of studies, so their individual weights are imprecise.
+
+Selection models are data-hungry: every band needs studies in it (`selmodel()` stops with an error if a band is empty, as it would for the `r nrow(d_pp)` published trials of the PET-PEESE example), and with modest numbers of studies it is better to use few cut-points (a single cut at 0.025, the "three-parameter selection model"), or fix the weights at plausible values and report how the estimate changes [@vevea2005].
+
+## The distribution of significant *P* values {#sec-pubbias-pcurve}
+
+A different family of methods looks not at effects versus precision but at the shape of the statistically significant *P* values. Under the null hypothesis, *P* values are uniform (@sec-pvalues-uniform), so among significant results each 0.01-wide slice from 0 to 0.05 is equally likely: a **flat** p-curve. With a real effect, small *P* values are more likely: a **right-skewed** curve, more so as power increases. With no effect but *P*-hacking (adding participants, dropping outliers or switching outcomes until *P* dips below 0.05), results bunch just below 0.05: a **left-skewed** curve [@simonsohn2014].
+
+```{r}
+#| label: fig-pcurves
+#| fig-cap: "Distribution of significant P values in 0.01 bins. No effect: flat. A real effect with 80% power: right-skewed. No effect plus optional stopping (start with 20 per arm, add 10 up to five times until P < 0.05): left-skewed. Dashed line: 20% per bin."
+#| fig-width: 10
+#| fig-height: 3.5
+#| out-width: "100%"
+set.seed(42)
+p_null <- 2 * pnorm(-abs(rnorm(20000)))
+p_true <- 2 * pnorm(-abs(rnorm(20000, 2.8, 1)))
+p_hack <- replicate(4000, {
+  x <- rnorm(70); y <- rnorm(70)
+  for (n in seq(20, 70, by = 10)) {
+    p <- t.test(x[1:n], y[1:n], var.equal = TRUE)$p.value
+    if (p < 0.05) break
+  }
+  p
+})
+tibble::tibble(p = c(p_null, p_true, p_hack),
+               scenario = rep(c("No effect", "Real effect, 80% power", "No effect + p-hacking"),
+                              c(20000, 20000, 4000))) |>
+  filter(p < 0.05) |>
+  mutate(bin = cut(p, seq(0, 0.05, 0.01), labels = c(".01", ".02", ".03", ".04", ".05")),
+         scenario = factor(scenario, c("No effect", "Real effect, 80% power", "No effect + p-hacking"))) |>
+  count(scenario, bin) |>
+  mutate(.by = scenario, pct = 100 * n / sum(n)) |>
+  ggplot(aes(bin, pct, group = scenario)) +
+  geom_hline(yintercept = 20, linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 1, colour = "#041E42") + geom_point(colour = "#041E42") +
+  facet_wrap(~ scenario) +
+  labs(x = "P value bin (significant results only)", y = "% of significant results")
+```
+
+Publication bias filters *which* significant studies are seen, but it cannot make a null effect produce right-skewed *P* values. A right-skewed curve is therefore evidence that the literature contains a real effect.
+
+### P-curve {#sec-pubbias-pcurve-test}
+
+P-curve keeps only the significant results and asks whether their *P* values are right-skewed. Each significant *P* value is converted to a "pp-value", its probability under the null given significance ($p/0.05$), and the pp-values are combined with Stouffer's method; a significant result indicates **evidential value**. A second test asks whether the curve is flatter than one produced by studies with only 33% power, which would suggest the evidence is too weak to trust.
+
+```{r}
+#| label: pcurve-fn
+pcurve_tests <- function(d) {
+  s   <- subset(d, p < 0.05 & yi > 0)
+  z   <- s$yi / s$sei
+  pp0 <- s$p / 0.05                                         # uniform under no effect
+  ncp <- qnorm(0.975) - qnorm(2 / 3)                        # z-shift giving 33% power
+  pp33 <- (pnorm(z, ncp, lower.tail = FALSE) + pnorm(-z, ncp)) / (1 / 3)  # uniform under 33% power
+  Z_rs <- sum(qnorm(pp0)) / sqrt(nrow(s))
+  Z_fl <- sum(qnorm(pmin(pp33, 1 - 1e-12))) / sqrt(nrow(s))
+  c(k_significant = nrow(s), `share P < 0.025` = mean(s$p < 0.025),
+    `right-skew test P` = pnorm(Z_rs), `flatness (33% power) test P` = pnorm(Z_fl, lower.tail = FALSE))
+}
+round(rbind(`True SMD 0.30` = pcurve_tests(lit), `True SMD 0` = pcurve_tests(lit0)), 3)
+```
+
+With a real effect the curve is strongly right-skewed and not flatter than a 33%-power literature; with no effect it is not right-skewed. P-curve tests for evidential value but does not give a good corrected estimate, needs several independent significant results, and is misleading if the studies test different hypotheses [@simonsohn2014]. `dmetar::pcurve()` and the online p-curve app implement the full method.
+
+### P-uniform {#sec-pubbias-puniform}
+
+P-uniform turns the same idea into an estimate [@vanassen2015; @vanaert2016]. For a candidate effect δ, compute each significant study's *conditional* *P* value: the probability, given δ and given that the study was significant, of a result at least as large as the one observed. At the true δ these conditional *P* values are uniform. If δ is too small, the observed effects look surprisingly large and the conditional *P* values pile up near 0; if δ is too large, they pile up near 1. P-uniform finds the δ at which they look uniform, here using the simple criterion that their sum equals its expectation, *k*/2.
+
+```{r}
+#| label: puniform-fn
+puniform_simple <- function(d) {
+  s <- subset(d, p < 0.05 & yi > 0)
+  crit <- qnorm(0.975) * s$sei                             # smallest significant effect
+  cond_p <- \(delta) pnorm((s$yi - delta) / s$sei, lower.tail = FALSE) /
+                     pnorm((crit - delta) / s$sei, lower.tail = FALSE)
+  k <- nrow(s); half_w <- qnorm(0.975) * sqrt(k / 12)      # normal approximation to Irwin-Hall
+  f <- \(delta, target) sum(cond_p(delta)) - target
+  c(estimate = uniroot(f, c(-2, 2), target = k / 2)$root,
+    lower = uniroot(f, c(-2, 2), target = k / 2 - half_w)$root,
+    upper = uniroot(f, c(-2, 2), target = k / 2 + half_w)$root)
+}
+round(rbind(`True SMD 0.30` = puniform_simple(lit), `True SMD 0` = puniform_simple(lit0)), 2)
+```
+
+The corrected estimates are close to the truth. P-uniform uses only significant studies and assumes homogeneous effects; with large heterogeneity it overestimates. The `puniform` package implements the exact method and p-uniform\*, an extension that uses all studies and allows heterogeneity:
+
+```{r}
+#| label: puniform-pkg
+#| eval: !expr requireNamespace("puniform", quietly = TRUE)
+library(puniform)
+puniform(yi = lit$yi, vi = lit$vi, side = "right", method = "P")
+puni_star(yi = lit$yi, vi = lit$vi, side = "right")
+```
+
+**Z-curve** applies related ideas to whole literatures, estimating the average power of the studies from their significant *z* statistics, and from that the expected rates of discovery and replication [@bartos2022zcurve]. It is designed for large, heterogeneous literatures rather than single meta-analyses (package `zcurve`).
+
+## How much selection would it take? {#sec-pubbias-sensitivity}
+
+Instead of estimating the selection, @mathur2020pubbias ask how severe it would have to be to explain away the result. Suppose that affirmative studies (significant and favouring treatment) are η times more likely to be published than non-affirmative ones. Each non-affirmative study then stands for η studies in the full literature, and a corrected estimate up-weights non-affirmative studies by η. The question is how large η must be to bring the estimate to zero. A simple fixed-effect version of the calculation:
+
+```{r}
+#| label: fig-eta
+#| fig-cap: "Corrected pooled SMD as the assumed selection ratio η increases (fixed-effect version: non-affirmative studies up-weighted by η). Green dashed: the truth (0.30). Red dotted: the selection ratio used in the simulation (6.7)."
+#| fig-width: 7.5
+#| fig-height: 4
+eta_fit <- function(d, eta) {
+  aff <- d$p < 0.05 & d$yi > 0
+  w   <- ifelse(aff, 1, eta) / d$vi
+  est <- sum(w * d$yi) / sum(w)
+  se  <- sqrt(sum(w^2 * d$vi)) / sum(w)
+  c(eta = eta, est = est, lo = est - 1.96 * se, hi = est + 1.96 * se)
+}
+etas <- c(1, 1.5, 2, 3, 4, 6.7, 10, 20, 50, 200)
+sens <- map_dfr(etas, \(e) eta_fit(lit, e))
+ggplot(sens, aes(eta, est)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#041E42", alpha = 0.15) +
+  geom_line(colour = "#041E42", linewidth = 1) + geom_point(colour = "#041E42") +
+  geom_hline(yintercept = 0.30, linetype = "dashed", colour = "#2E7D32") +
+  geom_vline(xintercept = 1 / 0.15, linetype = "dotted", colour = "#B22222") +
+  scale_x_log10(breaks = c(1, 2, 4, 10, 50, 200)) +
+  labs(x = "Selection ratio η (log scale)", y = "Corrected pooled SMD (95% CI)")
+```
+
+At the true selection ratio the corrected estimate is close to 0.30, and no plausible η brings it to zero, because the non-affirmative published studies themselves point to a positive effect. When the corrected estimate stays away from zero for any plausible degree of selection, publication bias alone cannot explain the result. The `PublicationBias` package implements the method with robust random-effects estimation and reports the η needed to reduce the estimate to zero or to any chosen value.
+
+## Robust Bayesian meta-analysis {#sec-pubbias-robma}
+
+Each method so far assumes one model of bias, and simulations show that every method fails in some realistic scenario [@carter2019]. **Robust Bayesian meta-analysis** (RoBMA) averages over models instead of choosing one [@maier2023robma; @bartos2023robmapsma]. It fits models that cross three questions (is there an effect? do the effects vary? is there publication bias, modelled by several selection models and by PET and PEESE?) and weights each model by how well it predicts the data. The output includes Bayes factors for the presence of an effect, of heterogeneity and of bias, and a model-averaged estimate whose uncertainty includes the uncertainty about which model is right.
+
+```{r}
+#| label: robma
+#| eval: !expr requireNamespace("RoBMA", quietly = TRUE)
+library(RoBMA)                     # requires JAGS
+fit1 <- RoBMA(d = lit$yi, se = lit$sei, algorithm = "ss", seed = 1)
+summary(fit1)
+```
+
+A well-known test case is a series of experiments that claimed evidence of precognition [@bem2011]. A naive meta-analysis finds a small, highly significant effect; RoBMA, allowing for publication bias, finds the evidence weak (the data are in the package as `Bem2011`). RoBMA is computationally heavier, depends on its priors, and like every method cannot recover studies whose results were never released.
+
+## Putting it together {#sec-pubbias-together}
+
+```{r}
+#| label: fig-all-methods
+#| fig-cap: "Several methods applied to the same published literature (true SMD 0.30, green dashed line)."
+#| fig-width: 8
+#| fig-height: 4
+pet_l   <- rma(yi, vi, mods = ~ sei, data = lit)
+peese_l <- rma(yi, vi, mods = ~ vi,  data = lit)
+pp_l    <- if (coef(summary(pet_l))["intrcpt", "pval"] < 0.10) peese_l else pet_l
+sel_l   <- selmodel(rma(yi, vi, data = lit, method = "ML"), type = "stepfun", steps = 0.025)
+tf_l    <- trimfill(naive)
+pu_l    <- puniform_simple(lit)
+eta_l   <- eta_fit(lit, 1 / 0.15)
+tibble::tribble(
+  ~method,                               ~est,          ~lo,              ~hi,
+  "Naive random effects",                naive$b[1],    naive$ci.lb,      naive$ci.ub,
+  "Trim-and-fill",                       tf_l$b[1],     tf_l$ci.lb,       tf_l$ci.ub,
+  "PET-PEESE (two-step)",                pp_l$b[1],     pp_l$ci.lb[1],    pp_l$ci.ub[1],
+  "Selection model (3PSM)",              sel_l$b[1],    sel_l$ci.lb[1],   sel_l$ci.ub[1],
+  "p-uniform (simple)",                  pu_l[1],       pu_l[2],          pu_l[3],
+  "Selection ratio η = 6.7 (fixed effect)", eta_l["est"], eta_l["lo"],   eta_l["hi"]) |>
+  mutate(method = factor(method, levels = rev(method))) |>
+  ggplot(aes(est, method)) +
+  geom_vline(xintercept = 0.30, colour = "#2E7D32", linetype = "dashed") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), colour = "#041E42") +
+  labs(x = "Estimated SMD (95% interval)", y = NULL)
+```
+
+| Method | Type | Known behaviour in simulations | Studies needed |
+|---|---|---|---|
+| Trim-and-fill | Detect and correct | Corrects too little; misleading with heterogeneity | ≥ 10 |
+| Egger's test | Detect | False positives for odds ratios | ≥ 10 |
+| Peters' test | Detect | Better calibrated for binary outcomes | ≥ 10 |
+| PET-PEESE | Correct | Over-corrects small effects; erratic with few studies | ≥ 20 |
+| Selection models | Correct | Close to unbiased if the selection model is right | ≥ 20 |
+| p-curve, p-uniform | Test, correct | Good with low heterogeneity; overestimate with high | ≥ 5 significant |
+| RoBMA | Correct | Good across many scenarios; no method wins everywhere | ≥ 10 |
+
+: Methods for publication bias (after @carter2019 and @bartos2023robmapsma). {#tbl-pubbias-methods .striped}
+
+A practical sequence: search registers and regulatory sources first; draw a funnel plot if there are at least 10 studies; test for asymmetry with a test suited to the outcome; then, as sensitivity analyses, apply at least two correction methods that make different assumptions (a regression method and a selection model, or RoBMA). If corrected estimates differ meaningfully from the naive one, rate down the certainty of evidence for publication bias.
+
+### Does correction work? {#sec-pubbias-works}
+
+The antidepressant trials offer a rare test, because the FDA records provide the complete evidence. @moreno2009 used only the published papers, fitted a regression line to the funnel plot and extrapolated it to a study of infinite size. Their adjusted estimate (0.29, 95% CI 0.23 to 0.35) was close to the FDA value (0.31), while the naive estimate from the journals was 0.41. It worked here because the bias came mainly from selective publication of small negative trials, there were many trials, and the true effects were similar. With few studies, high heterogeneity, or small studies that are genuinely different, corrections can be badly wrong, and usually there is no FDA record to check them against. Corrected estimates show how sensitive a naive result is to publication bias; they do not replace it.
+
+## Key points {.unnumbered}
+
+1. Publication, time-lag, language and outcome-reporting biases all make the published literature look more favourable; the antidepressant, rosiglitazone and reboxetine cases show the consequences.
+2. Searching registers, regulatory documents and clinical study reports is the main defence; statistical methods cannot recover unreleased data.
+3. A funnel plot shows small-study effects, which have causes other than publication bias; interpret it only with at least 10 studies, and use Peters' or Harbord's test for odds ratios.
+4. Trim-and-fill corrects too little and is misleading with heterogeneity; PET-PEESE and selection models make explicit, different assumptions and are better treated as sensitivity analyses.
+5. The shape of significant *P* values tests for evidential value (p-curve) and supports a corrected estimate (p-uniform).
+6. Ask how much selection would be needed to explain a result away; use RoBMA, or several methods, to reflect uncertainty about the bias model.
+
+## Exercises {.unnumbered}
+
+1. Re-run `lit-sim` with heterogeneity SD 0.20 instead of 0.05. How do PET-PEESE, the selection model and p-uniform perform?
+2. Draw a contour-enhanced funnel plot of the BCG trials with `funnel(m_bcg, level = c(90, 95, 99), shade = c("white", "grey80", "grey60"), refline = 0)`. Where do the trials fall?
+3. Fit the three-parameter selection model to `lit` with the weight for non-significant studies fixed at 0.5, 0.25 and 0.10 (`selmodel(..., delta = c(1, w))`). How sensitive is the estimate?
+4. Compute the p-curve tests for the published studies of `lit0` after adding five "p-hacked" studies with *P* values between 0.04 and 0.05.
+5. Find a meta-analysis in your field and compare its pooled estimate with PET-PEESE and a three-parameter selection model.
+
+## Further reading {.unnumbered}
+
+- @turner2008 and @moreno2009 on the antidepressant trials.
+- @sterne2011 for recommendations on funnel plots and asymmetry tests.
+- @stanley2014 on PET-PEESE; @vevea1995 and @vevea2005 on selection models.
+- @simonsohn2014, @vanaert2016 and @bartos2022zcurve on p-curve, p-uniform and z-curve.
+- @mathur2020pubbias on sensitivity analysis for publication bias; @maier2023robma on RoBMA.
+- @carter2019 for a comparison of correction methods by simulation.

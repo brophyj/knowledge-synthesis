@@ -1,0 +1,678 @@
+# Risk of Bias and GRADE {#sec-bias}
+
+```{r}
+#| label: setup-ch05
+#| include: false
+source("_common.R")
+suppressPackageStartupMessages({
+  library(tidyr)
+  library(robvis)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- distinguish bias (systematic error) from imprecision (random error), and explain why more data may only address the second;
+- describe where bias enters a trial — design, conduct, analysis and reporting — and summarise the empirical evidence that it distorts results;
+- list the non-reporting biases that shape which evidence a review can find;
+- assess risk of bias with [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) (randomised trials) and [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2) (non-randomised studies), and display the judgements with [`robvis`](https://www.riskofbias.info/welcome/robvis-visualization-tool);
+- explain, through regression to the mean, why change-from-baseline analyses are inferior to analysis of covariance, and how missing outcome data can bias a trial;
+- describe the [GRADE](https://www.gradeworkinggroup.org/) approach to rating the certainty of a body of evidence, and how it uses risk-of-bias judgements.
+
+**R packages:** `dplyr`, `tidyr`, `ggplot2`, `readr`, `robvis`.
+
+**Data:** `data/ch05/absolute_judgements.csv`, from the CAPphrase dataset [@kucharski2026capphrase].
+:::
+
+Chapters 2 to 4 dealt with finding, selecting and displaying the evidence. Before the evidence is combined, each study must be appraised: how far can its result be trusted? This chapter introduces the tools for appraising individual studies (risk-of-bias assessment) and the framework for rating a whole body of evidence (GRADE). @sec-certainty applies GRADE domain by domain.
+
+## Bias and imprecision {#sec-bias-what}
+
+A study's estimate can be wrong for two reasons. **Imprecision**, or random error, makes estimates scatter around the truth; it shrinks as studies grow and is quantified by the standard error and confidence interval. **Bias**, or systematic error, makes estimates deviate from the truth in a consistent direction. Bias arises from flaws in a study's design, conduct, analysis or reporting, and more data do not remove it: they only narrow the confidence interval around the wrong value [@boutron_ch7].
+
+The two are independent. A large trial can be precise and seriously biased; a small one can be imprecise but unbiased. This matters for synthesis: pooling biased studies in a meta-analysis produces an estimate that is precise but wrong.
+
+::: {.callout-important}
+## Precisely wrong
+A meta-analysis of biased trials is not high-quality evidence. It is a precise estimate of a biased quantity. IOW, it is precisely wrong!
+:::
+
+Assessments of bias are most often expressed qualitatively in words — "low", "some concerns", "high" — and such words lack precise definitions. People attach very different probabilities to phrases such as "likely", "a realistic possibility" or "little chance". In an online survey, more than 5000 respondents assigned a percentage to each of 19 such phrases [@kucharski2026capphrase]. @fig-phrases summarises their answers.
+
+```{r}
+#| label: fig-phrases
+#| fig-cap: "Probability assigned to 19 verbal phrases by more than 5000 respondents: median (circle), interquartile range (coloured bar, darker red for wider ranges) and 10th to 90th percentiles (grey). Adapted from J. Lopes' TidyTuesday visualisation 'The Scale of Chaos' [@lopes2026chaos]; data from the CAPphrase dataset [@kucharski2026capphrase]."
+#| fig-width: 8
+#| fig-height: 6
+#| fig-alt: "Horizontal interval chart of 19 probability phrases ordered by median. Phrases such as Realistic Possibility, Could Happen, Might Happen and May Happen have very wide ranges; Almost No Chance and Will Happen are narrow."
+phrases <- readr::read_csv("data/ch05/absolute_judgements.csv", show_col_types = FALSE)
+
+phrase_summary <- phrases |>
+  group_by(term) |>
+  summarise(q10 = quantile(probability, 0.10), q25 = quantile(probability, 0.25),
+            median = median(probability),
+            q75 = quantile(probability, 0.75), q90 = quantile(probability, 0.90)) |>
+  mutate(iqr = q75 - q25) |>
+  arrange(median, q25) |>
+  mutate(term = factor(term, levels = term))
+
+ggplot(phrase_summary, aes(y = term)) +
+  geom_linerange(aes(xmin = q10, xmax = q90), linewidth = 3, colour = "grey85") +
+  geom_linerange(aes(xmin = q25, xmax = q75, colour = iqr), linewidth = 3) +
+  geom_point(aes(x = median), shape = 21, fill = "white", size = 2.2) +
+  scale_colour_gradient(low = "#2C4A7E", high = "#C8102E",
+                        name = "Interquartile range (percentage points)") +
+  scale_x_continuous(breaks = seq(0, 100, 20), labels = function(x) paste0(x, "%")) +
+  labs(x = "Probability assigned", y = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Half of respondents placed "realistic possibility" somewhere between `r phrase_summary$q25[phrase_summary$term == "Realistic Possibility"]`% and `r phrase_summary$q75[phrase_summary$term == "Realistic Possibility"]`%, and "might happen", "may happen" and "could happen" were almost as diffuse. If "likely" can mean 40% to one reader and 80% to another, a bare label such as "some concerns" tells the reader of a review little. Risk-of-bias tools narrow this ambiguity in two ways. First, they standardise the *process*: every assessor answers the same signalling questions, and a published algorithm maps the answers to a judgement, so two assessors are more likely to agree. Second, they make the *reasoning* visible: the answers and the supporting text from the study report are recorded, so a reader can see why a result was judged "high risk" and disagree with a specific step rather than with an opaque label. The second matters as much as the first, which is why a judgement reported without its reasons cannot be checked.
+
+## Where bias enters a trial {#sec-bias-sources}
+
+Bias can enter at each stage of a randomised or non-experimental study. While the potential for bias in observational studies is generally well appreciated, the following gives examples of how bias can influence each stage of even randomised studies:
+
+- **Design.** Inadequate generation of the random sequence or concealment of allocation lets investigators influence who receives which treatment, producing groups that differ at baseline (*selection bias*).
+- **Conduct.** If participants or personnel know the allocation, they may behave differently, for example by adding co-interventions (*performance bias*). If outcome assessors know it, they may measure or classify outcomes differently (*detection bias*). Losses to follow-up that differ between groups, or are related to the outcome, break the comparability created by randomisation (*attrition bias*).
+- **Analysis.** Excluding randomised participants, or analysing them in the group they ended up in rather than the one they were assigned to, reintroduces the confounding that randomisation removed (*exclusion bias*, sometimes called *per-protocol* or *as-treated bias*). Running several analyses, outcome definitions or subgroups and presenting the most favourable (*selective analysis*, or "p-hacking"), or presenting a hypothesis suggested by the data as if it had been specified in advance (*HARKing*, hypothesising after the results are known), produces results that are favourable by selection. Stopping a trial early because an interim analysis looks favourable selects an extreme result (*truncation bias*, @sec-bias-evidence). Finally, an analysis can be unbiased on average yet misleading in the trial at hand, as when change scores over-correct a chance baseline imbalance (*regression to the mean*, @sec-bias-rtm).
+- **Reporting.** Reporting only some outcomes or analyses depending on the results (*selective outcome reporting bias*), or not publishing the study at all (*publication bias*); these and related problems are grouped as *non-reporting biases* (@sec-bias-nonreporting).
+- **Across all stages.** Financial and other **conflicts of interest** are not a separate mechanism: they can act through any of the four stages, for example in the choice of comparator, outcome, analysis or what is published (*sponsorship* or *funding bias*, @sec-bias-evidence).
+
+@fig-bias-stages summarises these entry points and the tools that address each.
+
+```{r}
+#| label: fig-bias-stages
+#| fig-cap: "Where bias enters a trial, and the main tools that detect it."
+#| fig-width: 9
+#| fig-height: 2.2
+#| fig-alt: "Four boxes in sequence: design, conduct, analysis and reporting, with examples of bias and the relevant tools under each."
+stages <- tibble::tibble(
+  x     = 1:4,
+  stage = c("Design", "Conduct", "Analysis", "Reporting"),
+  what  = c("sequence generation\nallocation concealment",
+            "blinding, co-interventions\nlosses to follow-up",
+            "not as randomised, p-hacking\nstopping early",
+            "selective outcomes\nnon-publication"),
+  tool  = c("RoB 2 domain 1", "RoB 2 domains 2-4",
+            "RoB 2 domains 2 and 5", "RoB 2 domain 5; ROB-ME;\nregisters, funnel plots"))
+ggplot(stages) +
+  geom_tile(aes(x, 2, fill = stage), width = 0.92, height = 0.9, show.legend = FALSE) +
+  geom_text(aes(x, 2.25, label = stage), colour = "white", fontface = "bold", size = 5) +
+  geom_text(aes(x, 1.85, label = what), colour = "white", size = 3.3, lineheight = 0.9) +
+  geom_text(aes(x, 1.38, label = tool), size = 3.3, lineheight = 0.9) +
+  annotate("segment", x = 1:3 + 0.47, xend = 1:3 + 0.53, y = 2, yend = 2,
+           arrow = arrow(length = unit(2, "mm"))) +
+  scale_fill_manual(values = c("#041E42", "#2C4A7E", "#5B7DB1", "#C8102E")) +
+  coord_cartesian(ylim = c(1.2, 2.5)) +
+  theme_void()
+```
+
+The tools named in the figure are described in @sec-bias-tools; the evidence that sponsorship and early stopping distort results is in @sec-bias-evidence.
+
+::: {.callout-warning}
+## Poor reporting is not the same as poor conduct
+A well-conducted trial may be poorly reported, and a well-reported trial may have been badly conducted. Where a report is silent, look for the protocol, the register entry and, if necessary, ask the authors before judging.
+:::
+
+## Empirical evidence that bias matters {#sec-bias-evidence}
+
+Meta-epidemiological studies compare trials with and without a given methodological flaw *within* the same meta-analyses, so that differences in clinical question do not explain the results. The result is a **ratio of odds ratios** (ROR): the odds ratio in flawed trials divided by that in sound trials. For outcomes coded so that an odds ratio below 1 favours the intervention, a ratio below 1 means that flawed trials show more benefit.
+
+An early large study of this kind examined 250 trials from 33 meta-analyses in pregnancy and childbirth [@schulz1995]. Trials with inadequate allocation concealment had odds ratios 41% lower, that is, more beneficial, than adequately concealed trials (ROR 0.59), and trials that were not double blind 17% lower (ROR 0.83). Later and larger studies found smaller average biases but confirmed the direction, and showed that the bias is concentrated in trials with **subjectively assessed outcomes** [@wood2008; @savovic2012]. Combining seven meta-epidemiological studies (1973 trials in 234 meta-analyses), @savovic2012 estimated RORs of 0.89 for inadequate or unclear sequence generation, 0.93 for allocation concealment and 0.87 for lack of double blinding. @fig-meta-epi shows these estimates together.
+
+```{r}
+#| label: fig-meta-epi
+#| fig-cap: "Ratios of odds ratios comparing trials with and without each flaw, from three meta-epidemiological studies. Values below 1 mean that flawed trials report more benefit. Data from @schulz1995 (adapted from its Table 2), @wood2008 and @savovic2012 (95% credible intervals)."
+#| fig-width: 8.5
+#| fig-height: 5
+#| fig-alt: "Forest plot of ratios of odds ratios. Schulz 1995 inadequate concealment 0.59; Wood 2008 subjective outcomes 0.69 and 0.75, objective outcomes 0.91 and 1.01; Savovic 2012 0.89, 0.93 and 0.87."
+meta_epi <- tibble::tribble(
+  ~source,                ~flaw,                                        ~ror, ~lo,  ~hi,
+  "Schulz 1995",          "Allocation concealment inadequate",          0.59, 0.48, 0.73,
+  "Schulz 1995",          "Allocation concealment unclear",             0.67, 0.60, 0.75,
+  "Schulz 1995",          "Not double blind",                           0.83, 0.71, 0.96,
+  "Wood 2008",            "Concealment inadequate/unclear: subjective", 0.69, 0.59, 0.82,
+  "Wood 2008",            "Concealment inadequate/unclear: objective",  0.91, 0.80, 1.03,
+  "Wood 2008",            "No blinding: subjective outcomes",           0.75, 0.61, 0.93,
+  "Wood 2008",            "No blinding: objective outcomes",            1.01, 0.92, 1.10,
+  "Savovi\u0107 2012",    "Sequence generation inadequate/unclear",     0.89, 0.82, 0.96,
+  "Savovi\u0107 2012",    "Concealment inadequate/unclear",             0.93, 0.87, 0.99,
+  "Savovi\u0107 2012",    "Lack of double blinding",                    0.87, 0.79, 0.96) |>
+  mutate(source = factor(source, unique(source)),
+         flaw = factor(flaw, rev(unique(flaw))))
+
+ggplot(meta_epi, aes(ror, flaw)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), colour = "#041E42") +
+  facet_grid(source ~ ., scales = "free_y", space = "free_y") +
+  scale_x_log10(breaks = c(0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1)) +
+  labs(x = "Ratio of odds ratios (log scale): < 1 = flawed trials show more benefit", y = NULL) +
+  theme(strip.text.y = element_text(angle = 0))
+```
+
+Two other sources of bias are well documented.
+
+**Funding.** In a systematic review of 30 studies, industry-sponsored research was about four times as likely as other research to report outcomes favourable to the sponsor (odds ratio 4.05, 95% CI 2.98 to 5.51) [@lexchin2003]. A later Cochrane methodology review of 75 papers estimated more modest but consistent associations, expressed as risk ratios: favourable efficacy results 1.27 (1.17 to 1.37) and favourable conclusions 1.34 (1.19 to 1.51), with no clear difference for harms [@lundh2017] (@fig-sponsor). Notably, industry-sponsored studies were *not* at higher risk of bias on the standard domains, so the usual tools do not capture this influence. Many mechanisms can contribute without any dishonesty: choice of comparator and dose, selection of outcomes and patients, selective publication, framing ("spin") and stopping early.
+
+```{r}
+#| label: fig-sponsor
+#| fig-cap: "Association between industry sponsorship and favourable results. Data from @lexchin2003 (odds ratio) and @lundh2017 (risk ratios); the two measures are not directly comparable."
+#| fig-width: 8
+#| fig-height: 2.8
+#| fig-alt: "Forest plot: Lexchin 2003 odds ratio 4.05 for outcomes favouring the sponsor; Lundh 2017 risk ratios 1.27 for favourable efficacy results, 1.34 for favourable conclusions and 1.37 with a wide interval for harms."
+sponsor <- tibble::tribble(
+  ~label,                                                ~est, ~lo,  ~hi,
+  "Lexchin 2003: outcome favours sponsor (OR)",          4.05, 2.98, 5.51,
+  "Lundh 2017: favourable efficacy results (RR)",        1.27, 1.17, 1.37,
+  "Lundh 2017: favourable conclusions (RR)",             1.34, 1.19, 1.51,
+  "Lundh 2017: favourable harms results (RR)",           1.37, 0.64, 2.93) |>
+  mutate(label = factor(label, rev(label)))
+ggplot(sponsor, aes(est, label)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), colour = "#C8102E") +
+  geom_text(aes(label = sprintf("%.2f (%.2f to %.2f)", est, lo, hi)), x = log10(7),
+            hjust = 0, size = 3.3) +
+  scale_x_log10(breaks = c(0.5, 1, 2, 4), limits = c(0.5, 16)) +
+  labs(x = "Industry vs other sponsorship (log scale)", y = NULL)
+```
+
+**Stopping early for benefit.** @bassler2010 identified 91 trials stopped early for benefit (*truncated* trials) and, from the same systematic reviews, 424 trials of the same questions that ran to completion (*non-truncated* trials). For each question they divided the relative risk (RR) in the truncated trial by the pooled RR of the non-truncated trials. The pooled **ratio of relative risks** was 0.71 (95% CI 0.65 to 0.77). In words: for the same clinical question, a trial that stopped early reported an RR about 29% lower, that is, a more favourable effect, than trials that ran their full course. If completed trials found RR = 0.80, a typical truncated trial would report about 0.71 × 0.80 ≈ 0.57. The difference was largest when fewer than 200 events had accrued at stopping, and it was present whether or not a formal stopping rule had been used.
+
+The mechanism is selection. A trial is stopped when an interim estimate crosses a boundary, and an interim estimate crosses it most easily when chance has pushed it towards benefit. A simulation shows that this selection alone, in trials that are otherwise flawless, reproduces Bassler's pattern.
+
+::: {.callout-note}
+## The simulation set-up
+- **Truth.** Every simulated trial compares two treatments whose *true* relative risk is **0.80** (a 20% relative reduction).
+- **Design.** An interim analysis is done after every 50 events, up to a planned maximum of 1000 events (20 looks).
+- **Stopping rule.** The trial stops for benefit at the first look where the test statistic is Z < −2.96 (two-sided P < 0.003), a conservative Haybittle–Peto-type boundary. If the boundary is never crossed, the trial runs to 1000 events.
+- **Estimate.** At the stopping point we record the estimated RR and the number of events. We use the usual large-sample approximation in which the variance of log RR is about 4 / (number of events).
+- We simulate 5000 such trials and group them by when they stopped.
+
+Two comparisons are of interest: each group's estimated RR against the **truth** (0.80), which we can only know in a simulation; and the stopped trials against the trials that **ran to completion**, which is the comparison Bassler made with real trials.
+:::
+
+```{r}
+#| label: fig-early-stop
+#| fig-cap: "Estimated relative risk in 5000 simulated trials with a true RR of 0.80 (dashed line), grouped by when they stopped. The dotted line is the average RR of the trials that ran to 1000 events, the comparator used by @bassler2010. The shaded band is where Bassler's ratio of relative risks (0.71, 95% CI 0.65 to 0.77) would place truncated trials relative to that comparator."
+#| fig-width: 8
+#| fig-height: 4.2
+#| fig-alt: "Box plots of estimated relative risk by stopping group. Trials stopped with fewer than 200 events have estimated RRs around 0.5, well below the true 0.80 and at or below the shaded Bassler band; later-stopped trials are closer to 0.80; trials run to completion are slightly above 0.80, at about 0.87."
+# One trial, analysed sequentially. We simulate the cumulative "score" (sum of
+# log RR x information) as a random walk: with D events, information = D / 4,
+# and each new block of information adds Normal(log(true_rr) * dI, dI).
+one_sequential_trial <- function(true_rr = 0.80,                  # the truth
+                                 looks   = seq(50, 1000, by = 50), # events at each look
+                                 z_stop  = -2.96) {                # stopping boundary
+  info  <- looks / 4                                   # information at each look
+  d_inf <- diff(c(0, info))                            # information added between looks
+  score <- cumsum(rnorm(length(looks), log(true_rr) * d_inf, sqrt(d_inf)))
+  z     <- score / sqrt(info)                          # Z statistic at each look
+  k     <- which(z < z_stop)[1]                        # first look crossing the boundary
+  stopped <- !is.na(k)
+  if (!stopped) k <- length(looks)                     # never crossed: run to the end
+  c(events  = looks[k],                                # events when the trial ended
+    stopped = stopped,                                 # 1 = stopped early for benefit
+    rr_hat  = exp(score[k] / info[k]))                 # estimated RR at that point
+}
+
+set.seed(2010)
+true_rr <- 0.80
+seq_trials <- as.data.frame(t(replicate(5000, one_sequential_trial(true_rr)))) |>
+  mutate(group = case_when(!stopped ~ "Ran to 1000 events",
+                           events < 200 ~ "Stopped, < 200 events",
+                           events < 500 ~ "Stopped, 200-499 events",
+                           TRUE ~ "Stopped, 500+ events"),
+         group = factor(group, c("Stopped, < 200 events", "Stopped, 200-499 events",
+                                 "Stopped, 500+ events", "Ran to 1000 events")))
+
+# Bassler's comparator: the (geometric) mean RR of trials that ran to completion
+rr_completed <- with(seq_trials, exp(mean(log(rr_hat[!stopped]))))
+
+ggplot(seq_trials, aes(group, rr_hat)) +
+  annotate("rect", xmin = -Inf, xmax = Inf,                    # Bassler band
+           ymin = 0.65 * rr_completed, ymax = 0.77 * rr_completed,
+           fill = "#C8102E", alpha = 0.15) +
+  geom_hline(yintercept = true_rr, linetype = "dashed") +
+  geom_hline(yintercept = rr_completed, linetype = "dotted") +
+  geom_boxplot(outlier.alpha = 0.2, fill = "#B9C6DE") +
+  annotate("text", x = 0.5, y = true_rr, label = "true RR 0.80",
+           vjust = 1.4, hjust = 0, size = 3.2) +
+  annotate("text", x = 0.5, y = rr_completed,
+           label = sprintf("completed trials %.2f", rr_completed),
+           vjust = -0.6, hjust = 0, size = 3.2) +
+  annotate("text", x = 3.5, y = 0.71 * rr_completed,
+           label = "Bassler 2010: truncated / completed\n= 0.71 (0.65 to 0.77)",
+           size = 3, colour = "#C8102E", lineheight = 0.9) +
+  scale_y_log10(breaks = c(0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.2)) +
+  labs(x = NULL, y = "Estimated relative risk (log scale)")
+```
+
+```{r}
+#| label: tbl-early-stop
+#| tbl-cap: "Simulated trials grouped by when they stopped: average estimated RR, compared with the truth and with trials that ran to completion (geometric means)."
+early_gm <- seq_trials |>
+  group_by(group) |>
+  summarise(n       = n(),
+            rr      = exp(mean(log(rr_hat))),          # average estimated RR
+            vs_true = rr / true_rr,                    # ratio to the true RR (0.80)
+            vs_comp = rr / rr_completed)               # Bassler-style ratio of RRs
+early_gm |>
+  kable(digits = 2, col.names = c("", "Trials", "Average estimated RR",
+                                  "Ratio to true RR", "Ratio to completed trials"))
+```
+
+Reading @fig-early-stop and @tbl-early-stop from left to right:
+
+- **Trials stopped with fewer than 200 events** report an average RR of about `r sprintf("%.2f", early_gm$rr[1])` when the truth is 0.80. Compared with the trials that ran to completion, their ratio of RRs is `r sprintf("%.2f", early_gm$vs_comp[1])`; for trials stopped with 200 to 499 events it is `r sprintf("%.2f", early_gm$vs_comp[2])`. Bassler's empirical 0.71, which pools real trials stopped at many different points, lies between the two, and Bassler too found the largest differences in trials stopped with fewer than 200 events. Small, early-stopped trials exaggerate benefit the most, because only an estimate that chance has pushed far towards benefit can cross a strict boundary with so little information.
+- **Trials stopped later** are progressively less biased; with 500 or more events their estimate is close to the truth.
+- **Trials that ran to 1000 events** report an average RR of about `r sprintf("%.2f", rr_completed)`, slightly *above* the true 0.80, so their ratio to the truth is greater than 1. This is the mirror image of the selection: the sequences in which chance happened to favour treatment were removed by stopping, so those left behind are, on average, those in which chance happened to work against it. Completed trials therefore understate the benefit a little.
+
+Two consequences follow. First, Bassler's ratio of 0.71 compares two groups that are biased in *opposite* directions, so it somewhat overstates how far truncated trials are from the truth, although they remain the more biased of the two. Second, every trial in the simulation was impeccably randomised and blinded: the bias is produced by the stopping decision alone, which is why no risk-of-bias domain detects it. Pooling all 5000 trials with weights proportional to their information, as a fixed-effect meta-analysis does, gives a ratio to the truth of `r round({w <- seq_trials$events; exp(sum(w * log(seq_trials$rr_hat / true_rr)) / sum(w))}, 3)`, close to 1. This is one reason not to exclude stopped trials from a meta-analysis, but to check whether they dominate it.
+
+These objections were raised as soon as Bassler's analysis appeared, in four letters to *JAMA* from trial statisticians [@berry2010letter; @goodman2010letter; @korn2010letter; @ellenberg2010letter]. Their main points were that membership of the "truncated" and "non-truncated" groups is determined by the trials' own results, so the comparison has selection built into it; that the trials most likely to stop early are those with large *true* effects, so part of the difference is not bias at all; and that, as in our simulation, stopped and completed trials together give a nearly unbiased estimate, so excluding or down-weighting the stopped trials would itself bias a meta-analysis. Ellenberg and colleagues accepted that stopped trials overestimate effects modestly but argued that existing methods can adjust for it. In their reply, Bassler's group maintained that truncated trials substantially overestimate effects, while noting that against *all* trials of the same question the ratio of relative risks was 0.85 rather than 0.71; they recommended shrinking truncated results towards the overall evidence rather than excluding them [@guyatt2010reply]. Shrinkage is exactly what a Bayesian or random-effects synthesis provides (@sec-bayes-ma). The practical lessons for a reviewer are to scrutinise truncated trials, to check by sensitivity analysis whether they drive the pooled result, and not to read 0.71 as the size of the bias relative to the truth.
+
+::: {.callout-tip}
+## Key point
+Flaws in design and conduct exaggerate treatment effects on average, especially for subjective outcomes. Risk-of-bias assessment is therefore not a formality: it identifies the studies whose results are most likely to be inflated.
+:::
+
+## Non-reporting biases {#sec-bias-nonreporting}
+
+A second layer of bias acts before any study is appraised: the selective availability of results. @tbl-nonreporting summarises the main types [@page_ch13].
+
+| Bias | Definition | Main defences |
+|---|---|---|
+| Publication bias | Whether results are published depends on their direction or significance | Trial registers; funnel plots (@sec-viz-funnel) |
+| Time-lag bias | Favourable results are published sooner | Trial registers with dates; updating searches |
+| Language bias | Favourable results are more likely to appear in English-language journals | Searching without language restrictions |
+| Citation bias | Favourable studies are cited more often, and so found more easily | Systematic database searching, not citation chasing alone |
+| Multiple publication bias | Favourable results are published more than once | Linking reports to studies by registration number (@sec-data-reports) |
+| Location bias | Favourable results appear in more accessible, better-indexed journals | Searching several databases and the grey literature |
+| Selective outcome reporting | Within a published study, only favourable outcomes or analyses are reported | Comparing paper with register and protocol (@sec-data-switching) |
+
+: Non-reporting biases. {#tbl-nonreporting .striped}
+
+These biases distort the evidence base independently of how well the included studies were conducted. Comprehensive searching (@sec-search) is the main defence; the [ROB-ME](https://www.riskofbias.info/welcome/rob-me-tool) tool provides a structured way to assess the risk of bias due to missing evidence in a synthesis [@page2023robme].
+
+## Assessing risk of bias {#sec-bias-tools}
+
+### RoB 2 for randomised trials {#sec-bias-rob2}
+
+The Cochrane risk-of-bias tool for randomised trials, [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool), assesses bias in five domains [@sterne2019rob2; @higgins_ch8]:
+
+1. **bias arising from the randomisation process** (sequence generation, allocation concealment, baseline imbalances);
+2. **bias due to deviations from intended interventions** (blinding, co-interventions, and whether an appropriate analysis was used to estimate the effect of assignment);
+3. **bias due to missing outcome data**;
+4. **bias in measurement of the outcome** (including whether assessors knew the allocation);
+5. **bias in selection of the reported result** (from multiple outcome measurements or analyses).
+
+Each domain contains signalling questions (answered yes, probably yes, probably no, no or no information) that lead, through an algorithm, to a judgement of **low risk**, **some concerns** or **high risk**. The overall judgement is low only if every domain is low; it is high if any domain is high, or if several domains raise some concerns that together substantially lower confidence in the result.
+
+Three features of [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) are easy to forget:
+
+- It assesses a **result**, not a study. The same trial can be at low risk of bias for mortality and high risk for a patient-reported outcome.
+- It requires the reviewer to state the **effect of interest**: the effect of *assignment* to the intervention (intention to treat) or of *adhering* to it. The appropriate analyses differ.
+- It is about bias, not reporting quality or imprecision. "Some concerns" should reflect genuine doubt about how the trial was conducted, not merely an omitted detail that could have been found in the protocol.
+
+### ROBINS-I for non-randomised studies {#sec-bias-robins}
+
+For non-randomised studies of interventions, [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2) compares each study with a hypothetical target trial (@sec-data-tte) across seven domains: **confounding, selection of participants, classification of interventions, deviations from intended interventions, missing data, measurement of outcomes and selection of the reported result** [@sterne2016robins]. Judgements are low, moderate, serious or critical risk of bias. [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2) is not simply [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) for observational studies: confounding has its own domain because, without randomisation, it is the main threat to validity, and misaligned time zero is assessed under the selection and classification domains.
+
+Like [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool), ROBINS-I assesses a **result**, not a study: the assessor first specifies the outcome, time point and analysis being judged, and the judgement applies to that result only [@robinsi_v2]. The same cohort study can therefore be at moderate risk of bias for all-cause mortality and at serious risk for a self-reported outcome, or for an outcome whose important confounders were not measured; the list of confounders that must be controlled is itself specific to the outcome. Version 2 of the tool (2025) keeps the seven domains, adds algorithms that map the signalling-question answers to domain judgements, and explicitly addresses immortal time bias, which the 2016 version did not [@robinsi_v2].
+
+### Displaying the judgements in R {#sec-bias-robvis}
+
+The [`robvis`](https://www.riskofbias.info/welcome/robvis-visualization-tool) package draws the standard displays from a data frame with one row per study and one column per domain [@mcguinness2021robvis]. It includes example data for both tools. @fig-rob2-traffic shows the "traffic-light" plot of individual judgements and @fig-rob2-summary the summary across studies, in which each bar shows the proportion of studies (optionally weighted) at each level of risk.
+
+```{r}
+#| label: fig-rob2-traffic
+#| fig-cap: "RoB 2 judgements for four example trials (robvis example data)."
+#| fig-width: 6
+#| fig-height: 4
+#| out-width: "70%"
+rob_traffic_light(data_rob2[1:4, ], tool = "ROB2")
+```
+
+```{r}
+#| label: fig-rob2-summary
+#| fig-cap: "Summary of RoB 2 judgements across the example trials."
+#| fig-width: 8
+#| fig-height: 3
+rob_summary(data_rob2, tool = "ROB2")
+```
+
+The same functions work for [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2) with `tool = "ROBINS-I"` and the seven ROBINS-I domains (@fig-robins).
+
+```{r}
+#| label: fig-robins
+#| fig-cap: "ROBINS-I judgements for three example non-randomised studies."
+#| fig-width: 6.5
+#| fig-height: 3.6
+#| out-width: "75%"
+# The example data are called data_robins in robvis 0.3.0 (CRAN), data_robins_i in later versions
+robins_example <- if (exists("data_robins_i")) data_robins_i else data_robins
+rob_traffic_light(robins_example[1:3, ], tool = "ROBINS-I")
+```
+
+If the extraction sheet (@sec-data-form) stores the domain judgements in this format, the figure is a single line of code.
+
+## Case study: the STRIDE trial {#sec-bias-stride}
+
+STRIDE randomised 792 adults with type 2 diabetes and symptomatic peripheral artery disease (intermittent claudication) to weekly semaglutide or placebo for 52 weeks [@bonaca2025stride]. The primary outcome was the ratio of maximum walking distance on a treadmill at week 52 to its value at baseline. The trial was double blind, funded by the manufacturer, and reported as positive, specifically "Semaglutide increased walking distance in patients with symptomatic peripheral artery disease and type 2 diabetes[@bonaca2025stride]." (@tbl-stride).
+
+```{r}
+#| label: tbl-stride
+#| tbl-cap: "STRIDE primary endpoint. Adapted from Table 2 of @bonaca2025stride. Medians (IQR) are observed; the estimated treatment ratio (ETR) is from the trial's model."
+stride_tab <- data.frame(
+  ` ` = "Maximum walking distance at week 52, ratio to baseline",
+  Semaglutide = "n = 338; 1.21 (0.95 to 1.55)",
+  Placebo     = "n = 345; 1.08 (0.86 to 1.36)",
+  `ETR (95% CI)` = "1.13 (1.06 to 1.21)",
+  P = "0.0004", check.names = FALSE)
+kable(stride_tab)
+```
+
+Two features deserve a closer look: an outcome expressed relative to each participant's baseline, and the participants who are missing from the table (396 were randomised to each arm).
+
+### Change from baseline and regression to the mean {#sec-bias-rtm}
+
+Any measurement made once contains measurement error and day-to-day variation. Participants whose baseline value happened to be unusually low will, on average, score higher when measured again even if nothing has changed: **regression to the mean** [@bland1994rtm]. In a randomised trial this matters through *chance baseline imbalance*. Randomisation makes the arms comparable on average, but in any one trial their baseline means differ a little. @vickers2001 show what follows:
+
+- An analysis of **follow-up values only** ignores the imbalance. If the treated arm happened to start worse, the treatment effect is *underestimated*.
+- An analysis of **change from baseline** (or of a ratio to baseline) over-corrects. The arm that started worse is expected to improve more by regression to the mean alone, so the treatment effect is *overestimated*. Analysing change does not control for baseline imbalance, *because of* regression to the mean.
+- **Analysis of covariance (ANCOVA)**, which regresses the follow-up value on treatment and baseline, adjusts by the amount the data indicate and is unaffected by the imbalance. It is also the most precise of the three.
+
+Each analysis is unbiased when averaged over all possible randomisations; the difference is in how each behaves *given the imbalance that actually occurred*, which is the trial that readers see. Harrell[@harrell_bbr_change] gives further reasons to avoid change scores as subtracting the baseline assumes that i) follow-up and baseline are on the same scale with a slope of exactly 1, ii) the change is unrelated to the baseline value, and iii) there are no floor or ceiling effects.
+
+A simulation makes the first of these assumptions, and its connection with regression to the mean, concrete.
+
+::: {.callout-note}
+## The simulation set-up
+- **Participants.** Each simulated trial has 396 participants per arm, as in STRIDE. Each participant has a *true* walking capacity drawn from a normal distribution with mean 185 m and SD 40 m.
+- **Measurement.** Walking distance is measured with error, SD 30 m, at both baseline and follow-up. The observed baseline is therefore the true capacity plus error.
+- **Treatment.** The true treatment effect is **10 m**: treated participants' follow-up is 10 m above their true capacity, controls' is not. This is the `effect = 10` argument of `one_trial()`.
+- **Analyses.** Each trial is analysed three ways: difference in mean follow-up values; difference in mean change from baseline; and ANCOVA (follow-up regressed on treatment and observed baseline). We also record the **chance baseline imbalance**: the treated arm's mean observed baseline minus the control arm's.
+- We repeat this 2000 times.
+
+Because the truth is known (10 m), we can see how far each analysis strays, and whether its errors depend on the baseline imbalance.
+:::
+
+```{r}
+#| label: rtm-sim
+# Simulate one trial and return the three effect estimates and the baseline imbalance
+one_trial <- function(n = 396,        # participants per arm
+                      effect = 10) {  # TRUE treatment effect on walking distance (m)
+  true_bl  <- rnorm(2 * n, mean = 185, sd = 40)       # true walking capacity
+  obs_bl   <- true_bl + rnorm(2 * n, sd = 30)         # baseline = truth + measurement error
+  treat    <- rep(0:1, each = n)                      # 0 = control, 1 = treated
+  followup <- true_bl + effect * treat +              # follow-up = truth + effect (treated only)
+              rnorm(2 * n, sd = 30)                   #             + new measurement error
+  change   <- followup - obs_bl                       # change from baseline
+  c(followup  = unname(diff(tapply(followup, treat, mean))),   # treated - control, follow-up
+    change    = unname(diff(tapply(change, treat, mean))),     # treated - control, change
+    ancova    = unname(coef(lm(followup ~ treat + obs_bl))["treat"]),  # ANCOVA estimate
+    imbalance = unname(diff(tapply(obs_bl, treat, mean))))     # treated - control baseline
+}
+set.seed(2027)
+sims <- as.data.frame(t(replicate(2000, one_trial())))   # 2000 trials, one row each
+
+# Mean and SD of each estimator across the 2000 trials (truth = 10 m)
+sims |>
+  summarise(across(c(followup, change, ancova), list(mean = mean, sd = sd))) |>
+  round(1)
+```
+
+All three analyses are unbiased on average: the mean estimates are close to the true 10 m. ANCOVA is the most precise (standard deviation of the estimates `r sprintf('%.1f', sd(sims$ancova))` m, against `r sprintf('%.1f', sd(sims$change))` m for change scores and `r sprintf('%.1f', sd(sims$followup))` m for follow-up values), so it needs the fewest participants for the same power. More important for the reader of a single trial, the follow-up and change-score estimates depend on the chance baseline imbalance, in opposite directions (@fig-rtm).
+
+```{r}
+#| label: fig-rtm
+#| fig-cap: "Estimated treatment effect against the chance difference in observed baseline means (treated minus control), in 2000 simulated trials with a true effect of 10 m (dashed line). The red line is the least-squares fit in each panel. Follow-up-only estimates rise and change-score estimates fall as the treated arm's baseline rises; ANCOVA estimates do not depend on it."
+#| fig-width: 9
+#| fig-height: 3.8
+sims |>
+  pivot_longer(c(followup, change, ancova), names_to = "analysis", values_to = "estimate") |>
+  mutate(analysis = factor(analysis, c("followup", "change", "ancova"),
+                           c("Follow-up only", "Change from baseline", "ANCOVA"))) |>
+  ggplot(aes(imbalance, estimate)) +
+  geom_point(alpha = 0.15, size = 0.8, colour = "#041E42") +
+  geom_smooth(method = "lm", se = FALSE, colour = "#C8102E") +   # the slope discussed below
+  geom_hline(yintercept = 10, linetype = "dashed") +              # true effect
+  facet_wrap(~ analysis) +
+  labs(x = "Chance baseline imbalance, treated - control (m)", y = "Estimated effect (m)")
+```
+
+How strongly does each estimate depend on the imbalance? The slope of each red line in @fig-rtm answers this: it is the number of metres by which the estimated effect shifts for each metre of chance baseline imbalance. The next chunk computes the three slopes by regressing the 2000 estimates on the 2000 imbalances, and compares them with the **reliability** of the baseline measurement, the share of the observed between-person variance that is real: $40^2 / (40^2 + 30^2) = 0.64$.
+
+```{r}
+#| label: rtm-slope
+# Slope of each estimator on the baseline imbalance, across the 2000 simulated trials
+slopes <- sapply(c(followup = "followup", change = "change", ancova = "ancova"),
+                 function(a) unname(coef(lm(sims[[a]] ~ sims$imbalance))[2]))
+reliability <- 40^2 / (40^2 + 30^2)   # var(true baseline) / var(observed baseline)
+round(c(slopes, reliability = reliability), 2)
+```
+
+The slopes follow directly from the reliability:
+
+- **Follow-up only: slope ≈ `r sprintf("%.2f", slopes["followup"])` (= reliability).** If the treated arm's observed baseline is 1 m higher by chance, only about `r sprintf("%.2f", reliability)` m of that is a real difference in walking capacity; the rest is measurement error. The real part carries through to follow-up, so the estimate is inflated by about `r sprintf("%.2f", reliability)` m. Ignoring the baseline *under*-corrects.
+- **Change from baseline: slope ≈ `r sprintf("%.2f", slopes["change"])` (= reliability − 1).** Subtracting the whole observed baseline removes the real `r sprintf("%.2f", reliability)` m *and* the `r sprintf("%.2f", 1 - reliability)` m of measurement error, which will not recur at follow-up. Subtracting it *over*-corrects by that amount. The sign is negative: when the treated arm starts *lower* by chance, the change-score estimate is too *high*.
+- **ANCOVA: slope ≈ `r sprintf("%.2f", slopes["ancova"])`.** ANCOVA estimates the coefficient on baseline from the data (here close to the reliability, `r sprintf("%.2f", reliability)`), so it removes the real part of the imbalance and nothing more.
+
+A worked example: in these simulated trials the chance imbalance has a standard deviation of about `r sprintf("%.1f", sd(sims$imbalance))` m, so an imbalance of 5 m is unremarkable. Suppose the treated arm happened to start 5 m lower. The change-score estimate would then be, on average, 10 + 5 × `r sprintf("%.2f", -slopes["change"])` ≈ `r sprintf("%.1f", 10 - 5 * slopes["change"])` m, overstating the true effect by about `r sprintf("%.1f", -5 * slopes["change"])` m, or `r round(-50 * slopes["change"])`%. The follow-up-only estimate would be about `r sprintf("%.1f", 10 - 5 * slopes["followup"])` m (an understatement), and the ANCOVA estimate would still be about 10 m. The over-correction of the change score *is* regression to the mean: the arm whose observed baseline was low partly because of measurement error drifts back up at follow-up, and the change score counts that drift as treatment effect.
+
+### STRIDE's ratio to baseline was a baseline-adjusted analysis {#sec-bias-stride-analysis}
+
+**In brief:** change scores are, in general, vulnerable to regression to the mean (@sec-bias-rtm), but STRIDE's result is not, because of *how* its ratio-to-baseline outcome was analysed.
+
+A ratio to baseline sounds like a change score, so one might conclude that STRIDE's result is vulnerable to regression to the mean. The protocol and the paper say otherwise. Walking distances were log-transformed and analysed with a mixed model for repeated measures that included the log baseline distance as a covariate [@stride_protocol; @bonaca2025stride]. On the log scale a ratio to baseline is a difference, $\log(Y/B) = \log Y - \log B$, and once $\log B$ is in the model as a covariate, analysing $\log(Y/B)$ or $\log Y$ gives *the same* treatment estimate; only the coefficient of $\log B$ changes, by exactly 1. The estimated treatment ratio is therefore an ANCOVA-type, baseline-adjusted estimate. We can check the identity on one simulated trial:
+
+```{r}
+#| label: stride-identity
+set.seed(2025)
+n <- 396
+trial_rtb <- tibble::tibble(
+  treat    = rep(0:1, each = n),
+  true_bl  = rlnorm(2 * n, log(185), 0.4),
+  baseline = true_bl * exp(rnorm(2 * n, sd = 0.2))) |>
+  mutate(week52 = true_bl * exp(log(1.13) * treat + rnorm(2 * n, sd = 0.2)))
+
+fit_ratio <- lm(log(week52 / baseline) ~ treat + log(baseline), data = trial_rtb)
+fit_level <- lm(log(week52)            ~ treat + log(baseline), data = trial_rtb)
+rbind(ratio_outcome = coef(fit_ratio), level_outcome = coef(fit_level)) |> round(4)
+```
+
+The treatment coefficients are identical (exponentiated, an estimated ratio of `r round(exp(coef(fit_ratio)["treat"]), 2)`); only the baseline coefficients differ, by 1. The medians in @tbl-stride, by contrast, are unadjusted summaries of each arm and should not be compared directly. The lesson is general: **the label of an outcome does not tell you how it was analysed**. Before judging an analysis, read the statistical methods and, where available, the protocol and analysis plan.
+
+### Missing outcome data {#sec-bias-missing}
+
+The primary outcome at week 52 was available for 338 of 396 participants (85%) in the semaglutide arm and 345 of 396 (87%) in the placebo arm (@tbl-stride). Losses of this size are common, but they matter if the reasons for missing data are related to the outcome, for example if participants whose claudication worsened, or who could not tolerate the drug, were less likely to attend the final treadmill test.
+
+How much could that change the result? A simple sensitivity analysis removes the 15% of participants with the *least favourable* results in one arm and the *most favourable* in the other, the worst pattern for an honest comparison.
+
+```{r}
+#| label: missing-sim
+set.seed(2028)
+n <- 396
+trial <- tibble(
+  treat    = rep(0:1, each = n),
+  baseline = rnorm(2 * n, 185, 40) + rnorm(2 * n, sd = 30)) |>
+  mutate(followup = baseline + 10 * treat + rnorm(2 * n, sd = 35))
+fit_full <- coef(lm(followup ~ treat + baseline, data = trial))["treat"]
+
+# Extreme scenario: the worst 15% of treated and the best 15% of controls go missing
+trial_obs <- trial |>
+  mutate(gain = followup - baseline) |>
+  group_by(treat) |>
+  arrange(if_else(treat == 1, -gain, gain), .by_group = TRUE) |>
+  slice_head(prop = 0.85) |>
+  ungroup()
+fit_miss <- coef(lm(followup ~ treat + baseline, data = trial_obs))["treat"]
+round(c(complete_data = fit_full, after_selective_loss = fit_miss), 1)
+```
+
+With complete data the estimate is close to the true 10 m. If 15% of each arm were lost in the most unfavourable way, the estimate would be `r round(fit_miss)` m. This extreme scenario is not a claim about what happened in STRIDE; it is a bound on what *could* have happened, and it shows why [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) asks whether missingness could depend on the true value of the outcome. Methods for handling missing data are developed in @sec-missing.
+
+### A RoB 2 assessment {#sec-bias-stride-rob}
+
+@fig-stride-rob summarises one reviewer's [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) assessment of the primary outcome. Randomisation was well conducted and the trial was double blind, so neither participants nor those supervising the treadmill test knew the allocation (domains 1, 2 and 4 at low risk). About 15% of outcome data were missing, and withdrawal could plausibly be related to walking capacity (domain 3, high risk). A reviewer persuaded by the trial's sensitivity analyses for missing data could reasonably judge this domain "some concerns" instead; the reasons matter more than the label. The primary outcome and its baseline-adjusted analysis were pre-specified in the protocol, but walking distance was analysed under several estimands and time points (domain 5, some concerns).
+
+```{r}
+#| label: fig-stride-rob
+#| fig-cap: "An illustrative RoB 2 assessment of STRIDE's primary outcome."
+#| fig-width: 5.5
+#| fig-height: 2.3
+#| out-width: "65%"
+stride_rob <- data.frame(
+  Study = "STRIDE (2025)",
+  D1 = "Low", D2 = "Low", D3 = "High", D4 = "Low", D5 = "Some concerns",
+  Overall = "High")
+rob_traffic_light(stride_rob, tool = "ROB2")
+```
+
+Note what the assessment does *not* capture. Had STRIDE analysed unadjusted change scores, the resulting sensitivity to chance baseline imbalance (@sec-bias-rtm) would not fit neatly into any [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) domain (it is a matter of precision and conditional bias rather than systematic error); it would be raised under domain 5 only if a baseline-adjusted analysis had been performed and not reported. Otherwise it is a weakness the reviewer must flag in the text. STRIDE avoided it by adjusting for baseline (@sec-bias-stride-analysis). Risk-of-bias tools structure judgement; they do not replace it.
+
+::: {.callout-tip}
+## Key point
+Assess risk of bias for each result, give reasons for each judgement, and report weaknesses that the tool's domains do not capture.
+:::
+
+## Introduction to GRADE {#sec-bias-grade}
+
+### From study-level bias to outcome-level certainty {#sec-bias-grade-what}
+
+Risk-of-bias tools judge individual results. Decisions need a judgement about a **body of evidence**: how confident can we be in the pooled effect on a given outcome? The [GRADE](https://www.gradeworkinggroup.org/) approach (Grading of Recommendations Assessment, Development and Evaluation) provides that judgement in a structured, transparent way, and is used by Cochrane, the WHO and most guideline developers [@guyatt2008grade; @schunemann_ch14].
+
+| | Risk-of-bias tool | GRADE |
+|---|---|---|
+| Assesses | Bias in a study's result | Certainty in a body of evidence |
+| Level | Each study, for each result | Each outcome, across studies |
+| Considers | Internal validity | Risk of bias, inconsistency, indirectness, imprecision, publication bias |
+| Output | Low / some concerns / high | High / moderate / low / very low |
+
+: Risk-of-bias tools and GRADE. {#tbl-rob-grade .striped}
+
+The two are complementary, not alternatives: risk-of-bias judgements are the input to the first [GRADE](https://www.gradeworkinggroup.org/) domain. In a culinary analogy, the risk-of-bias tool inspects each ingredient; [GRADE](https://www.gradeworkinggroup.org/) judges whether the finished dish can be trusted.
+
+### Certainty levels and the GRADE workflow {#sec-bias-grade-levels}
+
+[GRADE](https://www.gradeworkinggroup.org/) rates certainty at four levels [@balshem2011]:
+
+| Level | Symbol | Meaning |
+|---|---|---|
+| High | ⊕⊕⊕⊕ | We are very confident that the true effect lies close to the estimate |
+| Moderate | ⊕⊕⊕◯ | The true effect is likely to be close to the estimate, but may be substantially different |
+| Low | ⊕⊕◯◯ | The true effect may be substantially different from the estimate |
+| Very low | ⊕◯◯◯ | The true effect is likely to be substantially different from the estimate |
+
+: GRADE certainty levels. {#tbl-grade-levels .striped}
+
+GRADE's judgements are organised around **five reasons to rate certainty down** and **three reasons to rate it up** (@tbl-grade-domains). These eight considerations are the core of the approach.
+
+| Direction | Domain | The question it asks |
+|---|---|---|
+| ⬇ Rate down | **1. Risk of bias** | Do limitations in the design or conduct of the studies (RoB 2 or ROBINS-I judgements) cast doubt on the pooled result? |
+| ⬇ Rate down | **2. Inconsistency** | Do the study results differ more than chance would explain, without a credible explanation? |
+| ⬇ Rate down | **3. Indirectness** | Do the populations, interventions, comparators or outcomes studied differ from those of the question? |
+| ⬇ Rate down | **4. Imprecision** | Is the confidence interval wide enough to include effects that would lead to different decisions, or is the information small? |
+| ⬇ Rate down | **5. Publication bias** | Is the body of evidence likely to be missing studies or results, because of non-reporting? |
+| ⬆ Rate up | **Large effect** | Is the effect so large that bias alone is unlikely to explain it? |
+| ⬆ Rate up | **Dose–response** | Does a larger exposure produce a larger effect? |
+| ⬆ Rate up | **Opposing residual confounding** | Would plausible residual confounding have *reduced* the observed effect? |
+
+: The GRADE domains. Each "rate down" domain can lower certainty by one level (serious concern) or two (very serious). The "rate up" factors apply mainly to observational evidence with no serious reason to rate down. {#tbl-grade-domains .striped}
+
+The workflow, for each outcome:
+
+1. Assess risk of bias in each study's result ([RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) or [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2)).
+2. Synthesise the results (meta-analysis or structured narrative synthesis).
+3. **Start** at high certainty for randomised trials, low for observational studies.
+4. **Rate down** by one or two levels for each of the five domains in @tbl-grade-domains that raises serious or very serious concern.
+5. **Rate up** observational evidence, if no reason to rate down remains, for any of the three factors in @tbl-grade-domains.
+6. Report the final certainty with an explicit reason for every change.
+
+Ratings are made per outcome: the same review can provide high-certainty evidence for mortality and very low certainty for quality of life. Downgrades in different domains accumulate, but the same problem should not be counted twice. @sec-certainty works through each domain with real data and shows how the results are presented in a summary-of-findings table.
+
+::: {.callout-warning}
+## Study design is a starting point, not a verdict
+Starting randomised trials at high certainty does not mean that every trial result is trustworthy, and starting observational studies at low does not mean they are uninformative. The rest of [GRADE](https://www.gradeworkinggroup.org/) exists to move the rating to where the evidence actually belongs.
+:::
+
+The traditional "evidence pyramid" ranks study designs from expert opinion at the bottom to systematic reviews and meta-analyses at the top (@fig-pyramids, left). It is a useful mnemonic for where [GRADE](https://www.gradeworkinggroup.org/) *starts*, but it is a poor guide to where it ends. @murad2016pyramid proposed redrawing it with wavy boundaries between designs, to show that a design's position can move with its risk of bias, inconsistency, indirectness and imprecision, and with systematic reviews removed from the top and used as a lens through which the other designs are viewed. Others have been blunter (@fig-pyramids, right).
+
+```{r}
+#| label: fig-pyramids
+#| fig-cap: "Left: a traditional hierarchy of evidence by study design. Right: an alternative pyramid, adapted from a post by Darren Dahly [@dahly2017pyramid]. GRADE sits between the two: design sets the starting point, and the quality of the specific studies decides the rating."
+#| fig-width: 10
+#| fig-height: 4.2
+#| fig-alt: "Two triangles. Left: seven horizontal bands from expert opinion at the base to systematic reviews and meta-analyses at the apex. Right: a small blue apex labelled thoughtful, well-conducted studies of any design, above a large red base labelled the other garbage."
+levels_trad <- c("Expert opinion",
+                 "Case reports and case series", "Case-control studies",
+                 "Cohort studies", "Non-randomised controlled trials",
+                 "Randomised controlled trials",
+                 "Systematic reviews and meta-analyses")
+band <- function(i, n) {               # trapezium i (1 = bottom) of a pyramid of n bands
+  y0 <- (i - 1) / n; y1 <- i / n
+  data.frame(x = c(-(1 - y0), 1 - y0, 1 - y1, -(1 - y1)) / 2, y = c(y0, y0, y1, y1))
+}
+trad <- do.call(rbind, lapply(seq_along(levels_trad), function(i)
+  cbind(band(i, length(levels_trad)), id = i, panel = "Traditional hierarchy")))
+labs_trad <- data.frame(y = (seq_along(levels_trad) - 0.5) / length(levels_trad),
+                        label = levels_trad, panel = "Traditional hierarchy") |>
+  mutate(x = (1 - y) / 2 + 0.03)      # just right of each band
+alt <- rbind(
+  data.frame(x = c(-0.5, 0.5, 0.15, -0.15), y = c(0, 0, 0.7, 0.7), id = 1),
+  data.frame(x = c(-0.15, 0.15, 0, 0), y = c(0.7, 0.7, 1, 1), id = 2)) |>
+  mutate(panel = "An alternative view")
+labs_alt <- data.frame(x = 0, y = c(0.3, 0.78),
+                       label = c("The other garbage",
+                                 "Thoughtful,\nwell-conducted\nstudies of\nany design"),
+                       panel = "An alternative view")
+pyr <- rbind(trad, alt) |>
+  mutate(panel = factor(panel, c("Traditional hierarchy", "An alternative view")),
+         fill = case_when(panel == "An alternative view" & id == 1 ~ "#E05A55",
+                          panel == "An alternative view" ~ "#87C8F5",
+                          TRUE ~ colorRampPalette(c("#C8102E", "#F2C14E", "#5B9B5B",
+                                                    "#2C4A7E", "#6A3D9A"))(7)[id]))
+ggplot(pyr, aes(x, y)) +
+  geom_polygon(aes(group = id, fill = fill), colour = "white") +
+  geom_text(data = rbind(labs_trad, labs_alt) |>
+              mutate(panel = factor(panel, levels(pyr$panel))),
+            aes(label = label, hjust = ifelse(panel == "Traditional hierarchy", 0, 0.5)),
+            size = 3.2, lineheight = 0.85, fontface = "bold", colour = "black") +
+  scale_fill_identity() +
+  facet_wrap(~ panel, scales = "free_x") +
+  scale_x_continuous(expand = expansion(add = c(0.02, 0.02))) +
+  geom_blank(data = data.frame(x = c(-0.5, 1.3), y = 0, panel = "Traditional hierarchy") |>
+               mutate(panel = factor(panel, levels(pyr$panel)))) +
+  theme_void() +
+  theme(strip.text = element_text(size = 12, face = "bold"))
+```
+
+## Key points {.unnumbered}
+
+1. Bias is systematic error: more data narrow the confidence interval around the wrong value.
+2. Inadequate randomisation, allocation concealment and blinding exaggerate treatment effects, especially for subjective outcomes; industry funding and early stopping are also associated with more favourable results, and early stopping does so even in impeccably conducted trials.
+3. Non-reporting biases shape the evidence base before any study is appraised.
+4. [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) and [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2) assess the risk of bias in each result, domain by domain, with explicit reasons; [`robvis`](https://www.riskofbias.info/welcome/robvis-visualization-tool) displays the judgements.
+5. Analyses of change from baseline over-correct for chance baseline imbalance, because of regression to the mean; analyses of follow-up alone under-correct. ANCOVA adjusts correctly and is the most precise. Check how a trial actually analysed its outcome before judging it: STRIDE's ratio to baseline was analysed with baseline adjustment.
+6. [GRADE](https://www.gradeworkinggroup.org/) rates the certainty of a body of evidence for each outcome, using risk-of-bias judgements as one of five domains.
+
+## Exercises {.unnumbered}
+
+1. Using the [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) signalling questions [@sterne2019rob2], assess the risk of bias in the primary outcome of EMPEROR-Reduced [@packer2020emperor] (registration NCT03057977). Record a reason for each domain judgement. A worked answer is given in @sec-certainty-emperor.
+2. Change the measurement error in `one_trial()` (the `sd` of the baseline error) to 0, then to 60. How do the precision of the three analyses and the slopes in @fig-rtm change? Relate your answer to the reliability of the baseline measurement.
+3. In `stride-identity`, drop `log(baseline)` from both models. Do the treatment estimates still agree? Which analysis does each model now correspond to?
+4. In the missing-data example, how large would the losses have to be for the estimated effect to disappear?
+5. Find a published trial with a subjective primary outcome that was not blinded. Which [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) domains are affected, and how would you judge them?
+
+## Further reading {.unnumbered}
+
+- @boutron_ch7 and @higgins_ch8: Chapters 7 and 8 of the *Cochrane Handbook*, on bias and on [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool).
+- @sterne2019rob2 and @sterne2016robins for [RoB 2](https://www.riskofbias.info/welcome/rob-2-0-tool) and [ROBINS-I](https://www.riskofbias.info/welcome/robins-i-v2).
+- @savovic2012 for the meta-epidemiological evidence.
+- @bassler2010 on trials stopped early for benefit, read together with the letters it provoked [@berry2010letter; @goodman2010letter; @korn2010letter; @ellenberg2010letter] and the authors' reply [@guyatt2010reply].
+- @vickers2001 on analysing trials with baseline and follow-up measurements, @bland1994rtm on regression to the mean, and @harrell_bbr_change on the assumptions behind change scores.
+- @guyatt2008grade and @schunemann_ch14 for an introduction to [GRADE](https://www.gradeworkinggroup.org/).

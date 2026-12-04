@@ -1,0 +1,392 @@
+# Systematic Reviews of Observational Studies {#sec-obs}
+
+```{r}
+#| label: setup-ch19
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(purrr)
+  library(rms)          # rcs(): restricted cubic splines
+  library(dosresmeta)   # dose-response meta-analysis
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- explain why pooling observational studies can give a precise but wrong answer, and why low heterogeneity is no evidence of validity;
+- recognise the biases that observational studies share, and the problems that pooling adds, such as mixing odds ratios, risk ratios and hazard ratios;
+- compute and interpret an E-value, and draw the region of confounding strong enough to explain an association away;
+- present results by risk of bias rather than pooling everything, and decide when not to pool at all;
+- conduct a dose-response meta-analysis with linear, quadratic, spline and Gaussian-process curves, and explain why a gradient is not proof of causation.
+
+**R packages:** `dplyr`, `tidyr`, `purrr`, `ggplot2`, `metafor`, `rms`, `dosresmeta`, `knitr`.
+:::
+
+Many questions can only be answered with observational studies: harms too rare or too delayed for trials, exposures that cannot be randomised, and populations that trials exclude. Systematic reviews of such studies follow the same steps as reviews of trials, but the central threat is different. A trial's randomisation protects against confounding; in an observational study, confounding is the default. @sec-bias and @sec-appraise-obs introduced ROBINS-I, healthy-user, immortal-time and selection biases, and target trial emulation. This chapter is about what happens when such studies are combined.
+
+## Pooling does not remove confounding {#sec-obs-pooling}
+
+```{r}
+#| label: fig-obs-pool
+#| fig-cap: "Eight simulated studies of an exposure with no effect, all sharing the same healthy-user bias (about 22% apparent protection). The pooled estimate is precise, consistent and wrong."
+#| fig-width: 7
+#| fig-height: 4
+set.seed(42)
+k  <- 8
+lr <- rnorm(k, log(1.0) - 0.25, 0.08)        # truth RR = 1; shared bias of about -0.25 on the log scale
+se <- runif(k, 0.06, 0.18)
+pooled <- rma(lr, sei = se, method = "REML")
+tibble::tibble(label = c(paste("Study", 1:k), "Pooled"), rr = exp(c(lr, pooled$b)),
+               lo = exp(c(lr - 1.96 * se, pooled$ci.lb)), hi = exp(c(lr + 1.96 * se, pooled$ci.ub)),
+               type = c(rep("Study", k), "Pooled")) |>
+  mutate(label = factor(label, levels = rev(label))) |>
+  ggplot(aes(rr, label, colour = type)) +
+  geom_vline(xintercept = 1, colour = "#2E7D32", linewidth = 1) +
+  geom_pointrange(aes(xmin = lo, xmax = hi, shape = type)) +
+  scale_colour_manual(values = c(Study = "#041E42", Pooled = "#B22222"), guide = "none") +
+  scale_shape_manual(values = c(Study = 16, Pooled = 18), guide = "none") +
+  labs(x = "Risk ratio (truth = 1)", y = NULL)
+```
+
+When every study shares the same bias, pooling narrows the interval around the wrong answer. The studies agree with each other, so I² is low (here `r round(pooled$I2)`%): low heterogeneity is not evidence of validity. Healthy-user bias, confounding by indication, sick-stopper bias and immortal time (@sec-appraise-obs) are typically shared by most studies of a question, and pooling adds problems of its own:
+
+- studies adjust for different confounders, so the "same" estimate means different things in different studies;
+- odds ratios, risk ratios and hazard ratios are mixed;
+- what none of the studies measured stays confounded, however many studies are pooled.
+
+The practical rule is to assess each study with ROBINS-I [@sterne2016robins], exclude results at critical risk of bias, and present results by risk of bias rather than as a single pooled estimate [@reeves_ch24; @dekkers2019cosmos].
+
+### Mixing odds ratios and risk ratios {#sec-obs-noncollapse}
+
+Suppose a treatment reduces risk by 30% (RR = 0.70) in every population. When the outcome is rare, the odds ratio is about the same; when it is common, the odds ratio is more extreme.
+
+```{r}
+#| label: fig-or-rr
+#| fig-cap: "The odds ratio corresponding to a constant risk ratio of 0.70, as baseline risk increases."
+#| fig-width: 6
+#| fig-height: 3.5
+tibble::tibble(p0 = seq(0.01, 0.5, 0.005)) |>
+  mutate(p1 = 0.70 * p0, or = (p1 / (1 - p1)) / (p0 / (1 - p0))) |>
+  ggplot(aes(p0, or)) +
+  geom_hline(yintercept = 0.70, linetype = "dashed", colour = "#041E42") +
+  geom_line(colour = "#B22222", linewidth = 1.1) +
+  annotate("text", x = 0.5, y = 0.72, hjust = 1, label = "risk ratio = 0.70", colour = "#041E42") +
+  annotate("text", x = 0.5, y = 0.52, hjust = 1, label = "odds ratio", colour = "#B22222") +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Baseline risk", y = "Effect")
+```
+
+Pooling odds ratios from low- and high-risk populations creates spurious heterogeneity and an estimate that matches neither. When outcomes are common, convert odds ratios to risk ratios using each study's baseline risk (@sec-effects).
+
+## The E-value {#sec-obs-evalue}
+
+Adjusted estimates from observational studies remain open to unmeasured confounding. The **E-value** asks how strongly an unmeasured confounder would have to be associated with both the exposure and the outcome, on the risk-ratio scale and beyond the measured confounders, to explain away the observed association [@vanderweele2017evalue]:
+
+$$E = RR + \sqrt{RR \times (RR - 1)}, \qquad \text{using } 1/RR \text{ when } RR < 1 .$$
+
+An E-value close to 1 means a weak confounder could explain the result; around 2, a confounder doubling both the exposure and the outcome would suffice; 4 or more requires a very strong confounder. Report it for the point estimate and for the confidence limit closest to the null.
+
+```{r}
+#| label: evalue
+evalue_rr <- \(rr) { rr <- ifelse(rr < 1, 1 / rr, rr); rr + sqrt(rr * (rr - 1)) }
+ev <- evalue_rr(0.78); ev_ci <- evalue_rr(0.85)          # an illustrative pooled HR 0.78 (0.72 to 0.85)
+round(c(`E-value, estimate` = ev, `E-value, CI limit` = ev_ci), 2)
+```
+
+The E-value is the symmetric solution of a more general bound. A confounder that is $RR_{EU}$ times more common among the exposed and raises the outcome risk $RR_{UD}$ times can bias a risk ratio by at most $B = RR_{EU}RR_{UD}/(RR_{EU} + RR_{UD} - 1)$ [@ding2016bounding]. Setting $B$ equal to the observed RR traces every combination just strong enough to explain the association away.
+
+```{r}
+#| label: fig-evalue
+#| fig-cap: "Combinations of confounder-exposure and confounder-outcome associations strong enough to explain away an observed HR of 0.78 (on and above the curve). Red point: the E-value. Dashed box: a plausible range for healthy-user bias."
+#| fig-width: 6
+#| fig-height: 5
+rr_obs <- 1 / 0.78
+tibble::tibble(rr_EU = seq(rr_obs + 0.01, 4, 0.005)) |>
+  mutate(rr_UD = rr_obs * (rr_EU - 1) / (rr_EU - rr_obs)) |>
+  filter(rr_UD <= 4) |>
+  ggplot(aes(rr_EU, rr_UD)) +
+  geom_ribbon(aes(ymin = rr_UD, ymax = 4), fill = "#B22222", alpha = 0.12) +
+  geom_line(colour = "#1565C0", linewidth = 1.2) +
+  annotate("rect", xmin = 1.5, xmax = 2, ymin = 1.5, ymax = 2, fill = NA, colour = "grey30", linetype = "dashed") +
+  annotate("point", x = ev, y = ev, colour = "#B22222", size = 3) +
+  annotate("text", x = ev, y = ev, hjust = -0.15, label = sprintf("E-value = %.2f", ev), colour = "#B22222") +
+  annotate("text", x = 3.2, y = 3.4, label = "could explain\nthe association", colour = "#B22222") +
+  coord_cartesian(xlim = c(1, 4), ylim = c(1, 4)) +
+  labs(x = "Confounder-exposure association (RR)", y = "Confounder-outcome association (RR)")
+```
+
+The E-value does not say that confounding is present; it says how strong it would have to be. Whether that is plausible requires subject knowledge. Here, people who take preventive drugs also exercise more, smoke less and see doctors more often, and a confounder of the strength in the dashed box would explain much of the association.
+
+## A worked example: statins in primary prevention {#sec-obs-statins}
+
+For all-cause mortality, randomised trials of statins in primary prevention show about a 10% relative reduction, RR 0.89 (95% CI 0.85 to 0.93) [@yebyo2019statins]. Systematic reviews of observational studies report more: HR 0.86 (0.79 to 0.93) in ten studies of adults aged 65 or more without cardiovascular disease, with the certainty rated very low [@awad2021statins], and HR 0.72 (0.68 to 0.76), with I² of 95%, in 54 propensity-matched studies of mixed populations [@nowak2022statins]. The usual suspects are healthy users, prevalent users (survivors of early treatment), immortal time, and patients who stop statins when they become frail.
+
+What should a careful review of the observational evidence do? Ten simulated studies, built to resemble a typical review (none is real), illustrate.
+
+```{r}
+#| label: statin-studies
+studies <- tibble::tribble(
+  ~study, ~hr,  ~se,  ~robins,
+  "A", 0.76, 0.07, "Moderate", "B", 0.94, 0.06, "Serious",  "C", 0.73, 0.08, "Serious",
+  "D", 0.84, 0.07, "Critical", "E", 0.97, 0.08, "Moderate", "F", 0.79, 0.06, "Serious",
+  "G", 0.69, 0.09, "Critical", "H", 0.87, 0.05, "Moderate", "I", 0.75, 0.07, "Serious",
+  "J", 0.90, 0.06, "Serious") |>
+  mutate(robins = factor(robins, levels = c("Moderate", "Serious", "Critical")), label = paste("Study", study))
+res     <- rma(yi = log(hr), sei = se, data = studies, slab = label, method = "REML")
+res_mod <- rma(yi = log(hr), sei = se, data = studies, subset = robins == "Moderate", method = "REML")
+res_nc  <- rma(yi = log(hr), sei = se, data = studies, subset = robins != "Critical", method = "REML")
+```
+
+```{r}
+#| label: fig-statins
+#| fig-cap: "Ten simulated observational studies of statins and all-cause mortality, coloured by ROBINS-I rating, with pooled estimates for all studies and for moderate-risk studies only."
+#| fig-width: 8
+#| fig-height: 5.5
+rob_col <- c(Moderate = "#2E7D32", Serious = "#E07B00", Critical = "#B22222")
+fp <- forest(res, atransf = exp, refline = 0, at = log(c(0.5, 0.7, 1, 1.4)), colout = rob_col[studies$robins],
+             ilab = as.character(studies$robins), ylim = c(-3, res$k + 3), mlab = "All studies (REML)",
+             header = c("Study (simulated)", "HR [95% CI]"), xlab = "Hazard ratio, all-cause mortality")
+text(fp$ilab.xpos, res$k + 2, "ROBINS-I", font = 2, cex = fp$cex)
+addpoly(res_mod, row = -2, atransf = exp, col = rob_col["Moderate"], mlab = "Moderate risk of bias only")
+```
+
+```{r}
+#| label: statin-trend
+studies$rob <- as.numeric(studies$robins)                       # 1 Moderate, 2 Serious, 3 Critical
+mr <- rma(yi = log(hr), sei = se, mods = ~ rob, data = studies, method = "REML", test = "knha")
+sub_hr <- sapply(levels(studies$robins), \(r)
+  exp(coef(rma(yi = log(hr), sei = se, data = studies, subset = robins == r, method = "REML"))))
+```
+
+All ten studies give HR `r sprintf("%.2f", exp(res$b))`; excluding the critical-risk studies, as ROBINS-I guidance requires, `r sprintf("%.2f", exp(res_nc$b))`; the moderate-risk studies alone, `r sprintf("%.2f", exp(res_mod$b))`, closer to the trials. Pooled within each category, the HR is `r sprintf("%.2f", sub_hr[1])` (moderate), `r sprintf("%.2f", sub_hr[2])` (serious) and `r sprintf("%.2f", sub_hr[3])` (critical): the more biased the studies, the larger the apparent benefit, itself a signal of bias. A meta-regression on the ROBINS-I score gives a ratio of HRs of `r sprintf("%.2f (%.2f to %.2f)", exp(mr$b[2]), exp(mr$ci.lb[2]), exp(mr$ci.ub[2]))` per category; with ten studies it can neither confirm nor exclude the gradient (@sec-hetero-metareg).
+
+### Should the studies be pooled at all? {#sec-obs-decision}
+
+| Question | If no | If yes |
+|---|---|---|
+| Are populations, exposures, comparators and outcomes similar enough to combine? | Narrative synthesis | Continue |
+| Are any results at critical risk of bias (ROBINS-I)? | Continue | Exclude them from the synthesis |
+| Are all remaining results at low or moderate risk? | Pool with caution; sensitivity analysis excluding serious risk | Pool as the primary analysis |
+| Is the E-value large relative to plausible unmeasured confounders? | Confounding cannot be excluded; say so | Report the pooled estimate with its E-value |
+| Does the result agree with randomised evidence, where it exists? | Prefer the trials; report and explain the discordance | Report the pooled estimate |
+
+: A sequence of decisions before pooling observational studies (after @reeves_ch24 and @dekkers2019cosmos). {#tbl-obs-pool .striped}
+
+For statins in primary prevention, the observational estimates are large, precise and "significant"; an unmeasured confounder of plausible strength could explain them; the effect shrinks in the better studies; certainty starts low and is rated down for risk of bias; and the trials show a smaller effect. This is not an argument against statins. It is an argument for using the right evidence for the decision.
+
+## Dose-response meta-analysis {#sec-obs-dose}
+
+Most observational studies report results for several categories of exposure, not just "exposed" versus "unexposed". Collapsing them to a binary contrast throws information away, and different studies' cut-offs give different answers even when the underlying dose-response curve is the same.
+
+```{r}
+#| label: fig-cutoffs
+#| fig-cap: "A hypothetical J-shaped dose-response curve (navy), and the 'exposed vs unexposed' risk ratio obtained when four studies define exposure with different cut-offs (coloured lines)."
+#| fig-width: 8
+#| fig-height: 3.8
+f_true <- \(d) exp(-0.04 * d + 0.0012 * d^2)
+thr <- c(10, 20, 30, 40)
+binary <- sapply(thr, \(t) mean(f_true(seq(t, 50, 5))))
+ggplot(tibble::tibble(d = seq(0, 50, 0.5)), aes(d, f_true(d))) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +
+  geom_line(colour = "#041E42", linewidth = 1.2) +
+  geom_segment(data = tibble::tibble(thr, binary), aes(x = thr, xend = 50, y = binary, yend = binary,
+                                                       colour = factor(thr)), linewidth = 1) +
+  geom_text(data = tibble::tibble(thr, binary), aes(x = 51, y = binary, colour = factor(thr),
+            label = sprintf("exposed = >= %d g/day: RR %.2f", thr, binary)), hjust = 0, size = 3.2) +
+  scale_colour_manual(values = c("#B22222", "#E07B00", "#2E7D32", "#1565C0"), guide = "none") +
+  scale_x_continuous(limits = c(0, 85), breaks = seq(0, 50, 10)) +
+  labs(x = "Dose (g/day)", y = "Risk ratio")
+```
+
+**Dose-response meta-analysis** uses every category of every study in two steps [@orsini2012dose; @crippa2016dosresmeta]:
+
+1. Within each study, fit a curve through the log RRs against dose. The RRs share one reference group, so they are correlated; the method of @greenland1992trend reconstructs these correlations from the reported cases and totals, so that the shared reference is not counted several times.
+2. Across studies, pool the study-specific curves with a (multivariate) random-effects meta-analysis.
+
+The shape of the curve must be chosen: linear (one slope), quadratic (one symmetric bend), a **restricted cubic spline** (a smooth curve that bends where the data say and is linear beyond its outer knots), or a fully flexible **Gaussian process**. Pre-specify the main shape in the protocol.
+
+### Alcohol and cardiovascular disease {#sec-obs-alcohol}
+
+The `alcohol_cvd` data in `dosresmeta` hold six analyses (four case-control, two cohort) of alcohol intake and cardiovascular disease, each reporting adjusted RRs for three or four drinking categories against non-drinkers.
+
+```{r}
+#| label: alcohol-data
+data(alcohol_cvd)
+alcohol_cvd |> filter(id <= 2) |> select(author, type, dose, cases, n, logrr)
+```
+
+Two pairs of these "studies" (Malarcher and Vliegenthart) are wine and beer results from the same study, so the six analyses come from four independent studies. Entered separately, a shared reference group is counted twice, and the pooled interval is too narrow.
+
+```{r}
+#| label: tbl-alcohol-units
+#| tbl-cap: "Spline-based RR at 20 g/day vs non-drinkers, with the wine and beer analyses of the same studies treated in three ways."
+knots <- quantile(alcohol_cvd$dose, c(0.1, 0.5, 0.9))
+rr20 <- function(d) {
+  m <- dosresmeta(logrr ~ rcs(dose, knots), id = id, type = type, cases = cases, n = n, se = se,
+                  data = d, method = "reml")
+  p <- predict(m, newdata = data.frame(dose = c(0, 20)), xref = 0, expo = TRUE)[2, ]
+  tibble::tibble(Studies = length(unique(d$id)), `RR at 20 g/day (95% CI)` = sprintf("%.2f (%.2f to %.2f)", p$pred, p$ci.lb, p$ci.ub))
+}
+bind_rows(`All six, as if independent` = rr20(alcohol_cvd),
+          `One per study: wine` = rr20(subset(alcohol_cvd, !id %in% c(4, 6))),
+          `One per study: beer` = rr20(subset(alcohol_cvd, !id %in% c(3, 5))), .id = "Data used") |>
+  kable(align = "lcc")
+```
+
+Before pooling, check what the units of the meta-analysis are: one estimate per study, ideally for total alcohol, chosen by a pre-specified rule, with the alternatives as sensitivity analyses.
+
+```{r}
+#| label: alcohol-fits
+fit_dr <- \(f) dosresmeta(f, id = id, type = type, cases = cases, n = n, se = se, data = alcohol_cvd, method = "reml")
+m_lin  <- fit_dr(logrr ~ dose)
+m_quad <- fit_dr(logrr ~ dose + I(dose^2))
+m_rcs  <- fit_dr(logrr ~ rcs(dose, knots))
+grid   <- data.frame(dose = seq(0, 75, 0.5))
+curve_of <- function(m, label) {
+  p <- predict(m, newdata = grid, xref = 0, expo = TRUE)
+  tibble::tibble(dose = grid$dose, est = p$pred, lo = p$ci.lb, hi = p$ci.ub, model = label)
+}
+p_quad <- waldtest(Sigma = vcov(m_quad), b = coef(m_quad), Terms = 2)$chitest["P"]
+p_rcs  <- waldtest(Sigma = vcov(m_rcs), b = coef(m_rcs), Terms = 2)$chitest["P"]
+```
+
+A Gaussian process (GP) places a prior directly on smooth curves, with no knots to choose. With normal likelihoods it can be computed in closed form: the curve $g(d) = f(d) - f(0)$ has a squared-exponential covariance, the within-study covariances are the same Greenland-Longnecker matrices that `dosresmeta` uses, between-study heterogeneity enters as a random slope, and the hyperparameters are averaged over a grid weighted by prior times marginal likelihood.
+
+```{r}
+#| label: alcohol-gp
+nr <- subset(alcohol_cvd, dose > 0); y <- nr$logrr; dd <- nr$dose
+V  <- as.matrix(Matrix::bdiag(m_lin$Slist))                     # within-study (G-L) covariances
+kfun <- \(a, b, s, l) s^2 * exp(-outer(a, b, "-")^2 / (2 * l^2))
+kt   <- \(a, b, s, l) kfun(a, b, s, l) - kfun(a, 0, s, l) %*% t(rep(1, length(b))) -
+                      rep(1, length(a)) %*% kfun(0, b, s, l) + s^2   # covariance of f(d) - f(0)
+slope_cov <- outer(nr$id, nr$id, "==") * outer(dd, dd)          # random slope per study
+hyp <- expand.grid(s = seq(0.05, 1.5, length.out = 30), l = seq(5, 80, length.out = 30),
+                   tau = c(0, 0.005, 0.01, 0.02, 0.03))
+logpost <- apply(hyp, 1, \(h) {
+  S <- kt(dd, dd, h["s"], h["l"]) + V + h["tau"]^2 * slope_cov
+  -0.5 * (as.numeric(determinant(S)$modulus) + sum(y * solve(S, y))) +
+    dnorm(h["s"], 0, 0.5, log = TRUE) + dgamma(1 / h["l"], 3, 50, log = TRUE) - 2 * log(h["l"]) +
+    dnorm(h["tau"], 0, 0.02, log = TRUE)
+})
+set.seed(2026)
+gp_draws <- t(sapply(sample(nrow(hyp), 2000, replace = TRUE, prob = exp(logpost - max(logpost))), \(i) {
+  h  <- unlist(hyp[i, ]); S <- kt(dd, dd, h["s"], h["l"]) + V + h["tau"]^2 * slope_cov
+  Ks <- kt(grid$dose, dd, h["s"], h["l"])
+  C  <- kt(grid$dose, grid$dose, h["s"], h["l"]) - Ks %*% solve(S, t(Ks))
+  e  <- eigen((C + t(C)) / 2, symmetric = TRUE)
+  as.numeric(Ks %*% solve(S, y) + e$vectors %*% (sqrt(pmax(e$values, 0)) * rnorm(nrow(grid))))
+}))
+gp_q <- apply(exp(gp_draws), 2, quantile, c(0.5, 0.025, 0.975))
+gp_curve <- tibble::tibble(dose = grid$dose, est = gp_q[1, ], lo = gp_q[2, ], hi = gp_q[3, ], model = "Gaussian process")
+```
+
+```{r}
+#| label: fig-alcohol
+#| fig-cap: "Alcohol and cardiovascular disease: four pooled dose-response curves (line and 95% interval). Grey points: study-specific RRs."
+#| fig-width: 10
+#| fig-height: 3.6
+#| out-width: "100%"
+curves <- bind_rows(curve_of(m_lin, "Linear"), curve_of(m_quad, "Quadratic"),
+                    curve_of(m_rcs, "Restricted cubic spline"), gp_curve) |>
+  mutate(model = factor(model, levels = c("Linear", "Quadratic", "Restricted cubic spline", "Gaussian process")))
+ggplot(curves, aes(dose)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_point(data = mutate(nr, rr = exp(logrr)), aes(dose, rr), colour = "grey60", size = 1.5, inherit.aes = FALSE) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#041E42", alpha = 0.15) +
+  geom_line(aes(y = est), colour = "#041E42", linewidth = 1) +
+  facet_wrap(~ model, nrow = 1) +
+  scale_y_log10(breaks = c(0.25, 0.5, 1, 2, 4)) + coord_cartesian(ylim = c(0.25, 4)) +
+  labs(x = "Alcohol (g/day)", y = "RR vs non-drinkers (log scale)")
+```
+
+```{r}
+#| label: alcohol-summary
+#| include: false
+nadir <- curves |> slice_min(est, n = 1, by = model)
+at60  <- curves |> filter(dose == 60)
+```
+
+The linear model cannot bend, so it cannot show a J-curve. The quadratic and spline curves dip to a minimum around `r round(nadir$dose[nadir$model == "Restricted cubic spline"])` g/day (RR about `r sprintf("%.2f", nadir$est[nadir$model == "Restricted cubic spline"])`) and then rise; the Gaussian process, which is not forced into any shape, shows a shallower dip (minimum RR about `r sprintf("%.2f", min(gp_curve$est))`) and no clear rise. All agree on modestly lower risk at 10 to 20 g/day; above about 30 g/day the data are sparse, and at 60 g/day the spline's interval is `r with(filter(at60, model == "Restricted cubic spline"), sprintf("%.2f to %.2f", lo, hi))`. Tests of non-linearity give *P* = `r sprintf("%.2f", p_quad)` (quadratic) and `r sprintf("%.2f", p_rcs)` (spline): suggestive, not conclusive. Conclusions about shape should not hinge on one functional form.
+
+### Is the J-curve real? {#sec-obs-jcurve}
+
+The wider evidence shows why a consistent, dose-dependent association can still be confounded. In 84 cohort studies, drinkers had a lower incidence of coronary heart disease than non-drinkers, RR 0.71 (0.66 to 0.77) [@ronksley2011alcohol]. But "non-drinkers" include people who stopped because they were ill ("sick quitters"), and moderate drinkers differ from abstainers in income and health; after adjusting for abstainer bias and study quality, low-volume drinkers had no lower mortality than lifetime abstainers, RR 0.97 (0.88 to 1.07) [@stockwell2016alcohol]. **Mendelian randomisation** compares groups whose drinking differs because of genetic variants fixed at conception, so these biases cannot operate: carriers of a variant that reduces drinking had *lower* coronary risk, OR 0.90 (0.84 to 0.96) [@holmes2014alcohol], and in 500,000 Chinese adults genetically predicted drinking increased the risk of stroke and showed no protection against myocardial infarction [@millwood2019alcohol]. The dose-response meta-analysis described the shape of the association correctly; it could not say whether the shape was causal.
+
+GRADE allows observational evidence to be rated up for a large effect, a dose-response gradient, or when all plausible confounding would reduce the effect (@sec-certainty). Each is a trap: large effects rarely survive honest adjustment (check the E-value); gradients can be confounded, as the alcohol J-curve shows; and confounding that would reduce an apparent benefit is rarely demonstrable. Upgrading needs evidence that the effect is not confounded, such as a Mendelian randomisation study, a natural experiment or a trial, not only a consistent, dose-dependent association.
+
+### A second example: coffee and mortality {#sec-obs-coffee}
+
+The `coffee_mort` data hold 22 dose-response tables from cohort studies of coffee and all-cause mortality, the worked example of the dose-response chapter in @egger2022systematic, re-analysing @crippa2014coffee. Some studies use 0.5 or 2 cups/day, not 0, as the reference. A linear model gives one slope per study (log RR per cup/day), which can be pooled like any effect size:
+
+```{r}
+#| label: fig-coffee-slopes
+#| fig-cap: "Coffee and all-cause mortality: study-specific linear slopes (RR per additional cup/day) and the random-effects pooled slope with its 95% prediction interval."
+#| fig-width: 7.5
+#| fig-height: 6.5
+data(coffee_mort)
+cf_fit <- \(f, d = coffee_mort) dosresmeta(f, id = id, type = type, cases = cases, n = n, se = se, data = d, method = "reml")
+cf_lin <- cf_fit(logrr ~ dose)
+cf_slopes <- coffee_mort |> distinct(id, author, gender) |> arrange(id) |>
+  mutate(bi = unname(cf_lin$bi[, 1]), vi = unlist(cf_lin$Si))      # Si holds variances
+cf_re <- rma(yi = bi, vi = vi, data = cf_slopes, method = "REML", slab = paste0(author, " (", gender, ")"))
+forest(cf_re, atransf = exp, at = log(c(0.6, 0.8, 1, 1.2)), addpred = TRUE, cex = 0.75,
+       header = c("Study (sex)", "RR per cup/day [95% CI]"), xlab = "RR per additional cup/day")
+cf_pr <- predict(cf_re, transf = exp)
+```
+
+The pooled slope, RR `r sprintf("%.2f (%.2f to %.2f)", cf_pr$pred, cf_pr$ci.lb, cf_pr$ci.ub)` per cup/day with a prediction interval of `r sprintf("%.2f to %.2f", cf_pr$pi.lb, cf_pr$pi.ub)`, assumes every extra cup has the same effect, the first or the eighth. A spline lets the data decide:
+
+```{r}
+#| label: fig-coffee-curves
+#| fig-cap: "Coffee and all-cause mortality: linear and restricted cubic spline dose-response curves (knots at the quartiles of dose)."
+#| fig-width: 8
+#| fig-height: 3.6
+cf_knots <- quantile(coffee_mort$dose, c(0.25, 0.5, 0.75))
+cf_rcs   <- cf_fit(logrr ~ rcs(dose, cf_knots))
+cf_kl    <- cf_fit(logrr ~ rcs(dose, cf_knots), subset(coffee_mort, id == 3))   # one study alone
+cf_wald  <- \(m) waldtest(Sigma = vcov(m), b = coef(m), Terms = 2)$chitest
+cf_grid  <- data.frame(dose = seq(0, 8, 0.1))
+cf_curve <- \(m, label) { p <- predict(m, newdata = cf_grid, xref = 0, expo = TRUE)
+  tibble::tibble(dose = cf_grid$dose, est = p$pred, lo = p$ci.lb, hi = p$ci.ub, model = label) }
+cfc <- bind_rows(cf_curve(cf_lin, "Linear"), cf_curve(cf_rcs, "Restricted cubic spline"))
+ggplot(cfc, aes(dose)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#041E42", alpha = 0.15) +
+  geom_line(aes(y = est), colour = "#041E42", linewidth = 1) +
+  facet_wrap(~ model) + scale_y_log10(breaks = c(0.6, 0.7, 0.8, 0.9, 1, 1.1)) +
+  coord_cartesian(ylim = c(0.6, 1.15)) + labs(x = "Coffee (cups/day)", y = "RR of death vs 0 cups/day")
+cf_at <- \(m, d) with(filter(cfc, model == m, abs(dose - d) < 1e-8), sprintf("%.2f (%.2f to %.2f)", est, lo, hi))
+```
+
+The linear model keeps promising more benefit with every cup (RR `r cf_at("Linear", 8)` at 8 cups/day). The spline shows risk falling up to 3 or 4 cups/day (`r cf_at("Restricted cubic spline", 4)`) and then flattening (`r cf_at("Restricted cubic spline", 8)` at 8). One study alone (Klatsky 1993) cannot see the shape (test of non-linearity *P* = `r sprintf("%.2f", cf_wald(cf_kl)["P"])`, absence of evidence rather than evidence of a straight line); all 22 tables can (*P* `r ifelse(cf_wald(cf_rcs)["P"] < 1e-4, "< 0.0001", sprintf("= %.4f", cf_wald(cf_rcs)["P"]))`).
+
+Again, the curve describes an association. Heavy coffee drinkers smoke and drink more, which pushes the right-hand end of the curve up; people who become ill cut down, which makes the zero-cup reference look worse. A flat plateau could be a real effect or a spurious early benefit and residual harm partly cancelling. Genetically predicted coffee intake was not associated with mortality [@nordestgaard2016coffee], although caffeine-metabolism genes make coffee a difficult instrument. And every curve is informative only where there are data: the top category is usually open-ended, so "no evidence of harm up to 8 cups" is not "no harm".
+
+## Key points {.unnumbered}
+
+1. Pooling studies that share a bias gives a precise wrong answer; low heterogeneity is not evidence of validity.
+2. Assess each study with ROBINS-I, exclude critical-risk results, and present results by risk of bias; a larger effect in more biased studies is itself a signal of bias.
+3. Odds ratios exaggerate risk ratios when outcomes are common; do not pool them indiscriminately.
+4. The E-value states how strong unmeasured confounding would have to be to explain an association; judging its plausibility needs subject knowledge.
+5. Compare observational results with randomised evidence where it exists, and prefer the trials when they disagree.
+6. Dose-response meta-analysis uses every exposure category; its shape depends on the model, so use flexible models and check the units of analysis.
+7. A dose-response gradient can be confounded; Mendelian randomisation, natural experiments or trials are needed before rating observational evidence up.
+
+## Exercises {.unnumbered}
+
+1. Compute E-values for the statin example using all ten studies and the moderate-risk studies only. How do they compare with the plausible healthy-user range?
+2. In `statin-studies`, make the critical-risk studies show *smaller* benefits than the moderate-risk studies. What would that pattern suggest?
+3. Refit the alcohol spline with knots at the 25th, 50th and 75th percentiles of dose. Does the nadir move?
+4. Fit the quadratic model to the coffee data and compare its predictions at 8 cups/day with the spline.
+5. Find a systematic review of observational studies in your field. Does it present results by risk of bias, report an E-value, and compare with trials?
+
+## Further reading {.unnumbered}
+
+- @reeves_ch24 and @dekkers2019cosmos on reviews including non-randomised studies.
+- @vanderweele2017evalue on the E-value.
+- @orsini2012dose and @crippa2016dosresmeta on dose-response meta-analysis.
+- @holmes2014alcohol and @millwood2019alcohol on Mendelian randomisation and alcohol.

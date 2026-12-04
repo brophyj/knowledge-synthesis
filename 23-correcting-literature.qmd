@@ -1,0 +1,500 @@
+# Correcting the Published Literature: A Worked Audit {#sec-audit}
+
+```{r}
+#| label: setup-ch23
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(purrr)
+  library(patchwork)
+})
+f2   <- function(x) sprintf("%.2f", x)
+f3   <- function(x) sprintf("%.3f", x)
+ci_t <- function(est, lo, hi) sprintf("%.2f (%.2f to %.2f)", est, lo, hi)
+pct  <- function(x, d = 0) paste0(formatC(100 * x, format = "f", digits = d), "%")
+big  <- function(x) formatC(signif(x, 2), format = "d", big.mark = ",")
+navy <- "#041E42"; red <- "#C8102E"; green <- "#2E7D32"
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- audit a published meta-analysis end to end, using only its own data;
+- reproduce a published confidence interval and recognise when the result depends on how the interval was built;
+- judge how well a meta-analysis pins down heterogeneity, and check a published prediction interval;
+- find which trials carry a pooled result, with leave-one-out and cumulative analyses;
+- re-analyse the data with a Bayesian model to answer how probable, and how large, a benefit is;
+- translate the result into absolute effects and an order-of-magnitude cost, and write a conclusion the data support.
+
+**R packages:** `dplyr`, `tidyr`, `purrr`, `ggplot2`, `patchwork`, `metafor`, `knitr`; `brms` for code shown but not run here (its posterior draws are read from a file).
+:::
+
+The earlier chapters each introduced one method. This chapter uses them together to audit a single, influential meta-analysis. The aim is not to find fault for its own sake: a result that has influenced clinical guidelines deserves the same scrutiny we would give our own work, and the audit is a template for reading any meta-analysis that announces a result "for the first time".
+
+## The claim {#sec-audit-claim}
+
+In 2024, a systematic review and network meta-analysis of percutaneous revascularization strategies after myocardial infarction (MI) in patients with multivessel disease pooled 24 trials and 16,371 patients [@reddy2024revasc]. In its pairwise meta-analysis, complete revascularization, treating all significant lesions, was associated with a 15% reduction in all-cause mortality compared with treating the culprit artery only: RR 0.85 (95% CI 0.74 to 0.99). The conclusions stated that complete revascularization reduces all-cause mortality, and the discussion that a statistically significant and clinically relevant reduction in mortality was demonstrated "for the first time".
+
+We ask five questions of it, using **only the authors' own data**: the deaths and patients in each arm of the 15 trials in their mortality forest plot. We do not question which trials were included or how the data were extracted. Those are legitimate concerns, but the point here is that the conclusion is fragile *even if the data are accepted as given*, and a critique based on the authors' own data cannot be dismissed as "you chose different trials".
+
+1. Can we reproduce the headline result, and how was the interval built?
+2. Is the heterogeneity estimate trustworthy?
+3. Is the prediction interval correct, and what does it say?
+4. Which trials carry the result, and is it robust to them?
+5. How likely is a benefit, how large is it, and what would it cost?
+
+## The data {#sec-audit-data}
+
+```{r}
+#| label: audit-data
+dat <- data.frame(
+  study = c("Zhang 2015", "PRAGUE-13", "FIRE", "PRAMI", "DANAMI-3-PRIMULTI",
+            "Politi", "CvLPRIT", "COMPARE-ACUTE", "COMPLETE", "Hamza", "Ghani",
+            "Zhang 2023", "FULL REVASC", "Zhao", "HELP-AMI"),
+  year  = c(2015, 2015, 2023, 2013, 2015, 2010, 2019, 2017, 2019, 2016, 2012,
+            2023, 2024, 2016, 2004),
+  ai    = c(13,  6, 66, 12, 15, 10,  9,  4,   96, 1, 4, 3, 76, 3, 1),   # deaths, complete
+  n1i   = c(215, 106, 720, 234, 313, 130, 150, 295, 2016, 50, 79, 115, 764, 148, 52),
+  ci    = c(15,  7, 93, 16, 11, 13, 15, 10,  106, 4, 0, 4, 72, 4, 0),  # deaths, culprit-only
+  n2i   = c(213, 108, 725, 231, 314, 84, 146, 590, 2025, 50, 40, 114, 778, 158, 17))
+# log RRs; 0.5 added only to the two trials with a zero cell, as the authors did
+es <- escalc(measure = "RR", ai = ai, n1i = n1i, ci = ci, n2i = n2i,
+             data = dat, add = 0.5, to = "only0", slab = study)
+es$sei <- sqrt(es$vi)
+m_z     <- rma(yi, vi, data = es, method = "REML")                    # Wald z
+m_kh    <- rma(yi, vi, data = es, method = "REML", test = "knha")     # HKSJ
+m_adhoc <- rma(yi, vi, data = es, method = "REML", test = "adhoc")    # truncated HKSJ
+p_z <- predict(m_z, transf = exp); p_kh <- predict(m_kh, transf = exp)
+p_ad <- predict(m_adhoc, transf = exp)
+w <- setNames(weights(m_z), dat$study)
+big3 <- c("FIRE", "COMPLETE", "FULL REVASC")
+```
+
+```{r}
+#| label: fig-audit-forest
+#| fig-cap: "All-cause mortality, complete vs culprit-only revascularization: the 15 trials, the pooled estimate reproduced with the authors' method (REML with HKSJ, navy diamond), and the correctly computed 95% prediction interval (red)."
+#| fig-width: 11
+#| fig-height: 6.4
+#| out-width: "100%"
+fd <- as.data.frame(es) |>
+  mutate(rr = exp(yi), lo = exp(yi - 1.96 * sei), hi = exp(yi + 1.96 * sei), wt = w,
+         y = rev(seq_len(n())) + 2, counts = sprintf("%d/%d", ai, n1i), counts0 = sprintf("%d/%d", ci, n2i),
+         rr_txt = sprintf("%.2f (%.2f-%.2f)", rr, lo, hi))
+pool <- tibble::tibble(y = c(1, 0), lab = c("Pooled (HKSJ, as published)", "Prediction interval (correct)"),
+                       est = p_kh$pred, lo = c(p_kh$ci.lb, p_kh$pi.lb), hi = c(p_kh$ci.ub, p_kh$pi.ub),
+                       col = c(navy, red)) |>
+  mutate(rr_txt = sprintf("%.2f (%.2f-%.2f)", est, lo, hi))
+yl <- c(-0.6, max(fd$y) + 1.2)
+left <- ggplot() +
+  geom_text(data = fd, aes(0, y, label = study), hjust = 0, size = 3.8) +
+  geom_text(data = fd, aes(0.55, y, label = counts), hjust = 0, size = 3.6) +
+  geom_text(data = fd, aes(0.80, y, label = counts0), hjust = 0, size = 3.6) +
+  geom_text(data = pool, aes(0, y, label = lab), hjust = 0, size = 3.8, fontface = "bold", colour = pool$col) +
+  annotate("text", x = c(0, 0.55, 0.80), y = max(fd$y) + 1.1, label = c("Trial", "Complete", "Culprit"),
+           hjust = 0, fontface = "bold", size = 3.8) +
+  scale_y_continuous(limits = yl) + scale_x_continuous(limits = c(0, 1)) + theme_void()
+mid <- ggplot(fd, aes(y = y)) +
+  geom_vline(xintercept = 1, colour = "grey40") +
+  geom_vline(xintercept = p_kh$pred, colour = navy, linetype = "dashed") +
+  geom_linerange(aes(xmin = lo, xmax = hi), colour = "grey30") +
+  geom_point(aes(x = rr, size = wt), shape = 15, colour = navy) +
+  geom_polygon(data = tibble::tibble(x = c(p_kh$ci.lb, p_kh$pred, p_kh$ci.ub, p_kh$pred), y = c(1, 1.35, 1, 0.65)),
+               aes(x = x, y = y), fill = navy) +
+  geom_linerange(data = pool[2, ], aes(y = y, xmin = lo, xmax = hi), colour = red, linewidth = 1.2) +
+  scale_x_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 4, 10), labels = c("0.1", "0.25", "0.5", "1", "2", "4", "10"),
+                oob = scales::squish) +
+  coord_cartesian(xlim = c(0.08, 12)) + scale_size_area(max_size = 6, guide = "none") +
+  scale_y_continuous(limits = yl, breaks = NULL) +
+  labs(x = "Relative risk of death (log scale)", y = NULL) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.y = element_blank())
+right <- ggplot() +
+  geom_text(data = fd, aes(0, y, label = rr_txt), hjust = 0, size = 3.6) +
+  geom_text(data = fd, aes(1, y, label = sprintf("%.1f%%", wt)), hjust = 1, size = 3.6) +
+  geom_text(data = pool, aes(0, y, label = rr_txt), hjust = 0, size = 3.6, fontface = "bold", colour = pool$col) +
+  annotate("text", x = c(0, 1), y = max(fd$y) + 1.1, label = c("RR (95% CI)", "Weight"),
+           hjust = c(0, 1), fontface = "bold", size = 3.8) +
+  scale_y_continuous(limits = yl) + scale_x_continuous(limits = c(0, 1)) + theme_void()
+left + mid + right + plot_layout(widths = c(1.35, 1.1, 0.75))
+```
+
+## Can we reproduce it? {#sec-audit-reproduce}
+
+The paper used a REML random-effects model. That fixes the point estimate, RR `r f2(p_z$pred)`, but not the confidence interval, and the methods do not say how the interval was built. @sec-models-hksj described three options: the Wald interval, which treats τ² as known; the Hartung-Knapp-Sidik-Jonkman (HKSJ) interval, which multiplies the standard error by $\sqrt q$ and uses a *t* distribution, where $q = \sum_i w_i (y_i - \hat\mu)^2/(k-1)$ [@hartung2001; @knapp2003]; and a truncated HKSJ interval, which never lets *q* fall below 1, so that the interval is never narrower than the Wald interval [@jackson2017hk; @rover2015hksj].
+
+```{r}
+#| label: tbl-audit-ci
+#| tbl-cap: "The same REML model with three ways of building the confidence interval."
+tibble::tibble(`CI method` = c("Wald z (τ treated as known)", "HKSJ", "Truncated HKSJ (q ≥ 1)"),
+               `RR (95% CI)` = c(ci_t(p_z$pred, p_z$ci.lb, p_z$ci.ub), ci_t(p_kh$pred, p_kh$ci.lb, p_kh$ci.ub),
+                                 ci_t(p_ad$pred, p_ad$ci.lb, p_ad$ci.ub)),
+               P = f3(c(m_z$pval, m_kh$pval, m_adhoc$pval)),
+               q = c("not used", f2(m_kh$s2w), sprintf("%s (truncated)", f2(m_adhoc$s2w))),
+               ` ` = c("", "matches the paper", "")) |>
+  kable(align = "lccll")
+```
+
+Only HKSJ reproduces the published result. The answer to "is *q* below 1?" is in the last column: $q$ = `r f2(m_kh$s2w)` (`m_kh$s2w` in metafor). The trials agree *better* than their standard errors predict, so HKSJ shrinks the interval below the Wald interval; the truncated version resets *q* to 1. The two intervals without that property both include 1.
+
+```{r}
+#| label: fig-audit-many
+#| fig-cap: "The pooled relative risk of death and its 95% CI under six defensible analyses of the same 15 trials. The published analysis is in red."
+#| fig-width: 9
+#| fig-height: 4.2
+m_ee   <- rma(yi, vi, data = es, method = "EE")
+m_mh   <- rma.mh(ai = ai, n1i = n1i, ci = ci, n2i = n2i, data = dat, measure = "RR")
+m_glmm <- rma.glmm(measure = "OR", ai = ai, n1i = n1i, ci = ci, n2i = n2i, data = dat, model = "UM.FS")
+many <- tibble::tibble(
+  method = c("Random effects, HKSJ (published)", "Random effects, Wald z", "Random effects, truncated HKSJ",
+             "Common effect, inverse variance", "Common effect, Mantel-Haenszel", "Binomial GLMM (odds ratio)"),
+  est = exp(c(coef(m_kh), coef(m_z), coef(m_adhoc), coef(m_ee), coef(m_mh), coef(m_glmm))),
+  lo  = exp(c(m_kh$ci.lb, m_z$ci.lb, m_adhoc$ci.lb, m_ee$ci.lb, m_mh$ci.lb, m_glmm$ci.lb)),
+  hi  = exp(c(m_kh$ci.ub, m_z$ci.ub, m_adhoc$ci.ub, m_ee$ci.ub, m_mh$ci.ub, m_glmm$ci.ub)),
+  p   = c(m_kh$pval, m_z$pval, m_adhoc$pval, m_ee$pval, m_mh$pval, m_glmm$pval)) |>
+  mutate(method = forcats::fct_reorder(method, hi), pub = grepl("published", method),
+         lab = sprintf("%.2f (%.2f-%.2f)  P = %.3f", est, lo, hi, p))
+ggplot(many, aes(est, method, colour = pub)) +
+  geom_vline(xintercept = 1, colour = "grey40") +
+  geom_linerange(aes(xmin = lo, xmax = hi), linewidth = 1) + geom_point(size = 3) +
+  geom_text(aes(x = 1.07, label = lab), hjust = 0, size = 3.5) +
+  scale_colour_manual(values = c(navy, red), guide = "none") +
+  scale_x_continuous(limits = c(0.68, 1.4), breaks = seq(0.7, 1.05, 0.05)) +
+  labs(x = "Relative risk of death (95% CI)", y = NULL)
+```
+
+Every analysis gives RR ≈ 0.85; the upper limit lies between `r f2(min(many$hi))` and `r f2(max(many$hi))`, and *P* between `r f3(min(many$p))` and `r f3(max(many$p))`. "Significant" or "not significant" depends on a defensible but arbitrary choice: the result sits on a knife-edge. Nothing about the data changes between *P* = 0.035 and *P* = 0.074, only the formula for the interval, and the difference between "significant" and "not significant" is not itself statistically significant [@gelman2006difference; @wasserstein2016]. A better summary of the frequentist results is that the data are compatible with relative risks from about 0.71 to about 1.02: most compatible with a modest benefit, with neither a large benefit nor no benefit excluded.
+
+## Heterogeneity: "I² = 7%" {#sec-audit-tau}
+
+The paper reports I² = 7.1% and a non-significant *Q* test. How well do these data pin down the between-trial SD, τ?
+
+```{r}
+#| label: audit-tau
+tau_ci <- confint(m_z)$random
+est_tau2 <- sapply(c(DL = "DL", REML = "REML", PM = "PM", ML = "ML", SJ = "SJ"),
+                   \(x) rma(yi, vi, data = es, method = x)$tau2)
+tau_hi <- tau_ci["tau", "ci.ub"]
+wi <- 1 / es$vi
+s2_typ <- (m_z$k - 1) * sum(wi) / (sum(wi)^2 - sum(wi^2))   # "typical" within-trial variance
+i2_of  <- \(tau2) tau2 / (tau2 + s2_typ)
+round(est_tau2, 3)
+round(tau_ci[c("tau", "I^2(%)"), ], 2)
+```
+
+The estimators give τ² from `r f3(min(est_tau2))` to `r f3(max(est_tau2))`, and the Q-profile 95% CI for τ runs from 0 to `r f2(tau_hi)`, with I² anywhere from 0% to `r round(tau_ci["I^2(%)", "ci.ub"])`%. Q has little power here, because `r pct(sum(w[big3]) / 100)` of the weight sits in three trials. A non-significant Q test is absence of evidence, not evidence of absence [@rucker2008]; "I² = 7%" should be read as "heterogeneity uncertain", not "homogeneous".
+
+What would τ = `r f2(tau_hi)` mean? If μ and τ were known, the true effects would follow $\theta_i \sim N(\mu, \tau^2)$, and 95% of true RRs would lie within $e^{\mu \pm 1.96\tau}$. This describes the spread of the true effects across settings, so it uses τ, not $SE(\hat\mu)$, which only measures how well the average is known. Centred on RR 0.85, τ = `r f2(tau_hi)` gives true effects from `r f2(exp(log(0.85) - 1.96 * tau_hi))` to `r f2(exp(log(0.85) + 1.96 * tau_hi))`, from large benefit to clear harm. Over the same range of τ, I² runs from `r round(100 * i2_of(m_z$tau2))`% (at the REML τ of `r f2(sqrt(m_z$tau2))`) to `r round(100 * i2_of(tau_hi^2))`%, because I² = τ²/(τ² + s²) is relative to the precision of a typical trial, here s = `r f2(sqrt(s2_typ))` [@higgins2002i2]. To judge whether effects differ enough to matter clinically, look at τ or the prediction interval, not I².
+
+## The prediction interval {#sec-audit-pi}
+
+The prediction interval (PI) estimates where the true effect in a new setting is likely to fall (@sec-models-pi). It plugs in estimates for μ and τ, so it adds $SE(\hat\mu)^2$ to $\hat\tau^2$ and uses a *t* distribution rather than 1.96 [@higgins2009re; @riley2011; @inthout2016pi]:
+
+$$\hat\mu \pm t\,\sqrt{\hat\tau^2 + SE(\hat\mu)^2}.$$
+
+Because the PI is centred on the same $\hat\mu$ as the CI and adds a non-negative term, it **always contains the CI**. Anyone can check a published PI in seconds: does it contain the CI?
+
+The paper printed "prediction interval −0.39 to −0.08" as text beside a forest plot drawn on the RR scale. On the RR scale that is `r f2(exp(-0.39))` to `r f2(exp(-0.08))`. Its upper limit, 0.92, lies below the CI's upper limit, 0.99, so it does not contain the CI, which is impossible.
+
+```{r}
+#| label: tbl-audit-pi
+#| tbl-cap: "Confidence and prediction intervals from the authors' model (REML with HKSJ), on the log and RR scales."
+k <- m_z$k
+pi_t <- exp(coef(m_z) + c(-1, 1) * qt(0.975, k - 2) * sqrt(m_z$tau2 + m_z$se^2))   # Higgins, t(k-2)
+tibble::tibble(
+  Interval = c("CI", "PI (HKSJ, t with k − 1 df, as metafor)", "PI (Higgins, t with k − 2 df)", "PI as published"),
+  `Log scale` = c(sprintf("%.2f to %+.2f", log(p_kh$ci.lb), log(p_kh$ci.ub)),
+                  sprintf("%.2f to %+.2f", log(p_kh$pi.lb), log(p_kh$pi.ub)),
+                  sprintf("%.2f to %+.2f", log(pi_t[1]), log(pi_t[2])), "-0.39 to -0.08"),
+  `RR scale` = c(sprintf("%.2f to %.2f", p_kh$ci.lb, p_kh$ci.ub), sprintf("%.2f to %.2f", p_kh$pi.lb, p_kh$pi.ub),
+                 sprintf("%.2f to %.2f", pi_t[1], pi_t[2]), sprintf("%.2f to %.2f", exp(-0.39), exp(-0.08)))) |>
+  kable(align = "lcc")
+```
+
+With $\hat\tau^2$ = `r sprintf("%.4f", m_kh$tau2)` and $SE(\hat\mu)$ = `r f3(m_kh$se)`, the correct PI on the log scale is `r f2(log(p_kh$pi.lb))` to +`r f2(log(p_kh$pi.ub))`. The lower limits match the published one; the upper limit has **lost its sign**. As published, the PI says that in every new setting complete revascularization reduces mortality by 8% to 32%. Correctly computed, it says that in a new setting the effect could be anything from a `r round(100 * (1 - pi_t[1]))`% reduction to a `r round(100 * (pi_t[2] - 1))`% increase. A transcription error turns "uncertain in a new setting" into "always beneficial".
+
+## Where does the result come from? {#sec-audit-influence}
+
+```{r}
+#| label: audit-influence
+rr_of   <- \(s) exp(es$yi[dat$study == s])
+no_fire <- predict(rma(yi, vi, data = es, subset = study != "FIRE"), transf = exp)
+b3      <- predict(rma(yi, vi, data = es, subset = study %in% big3, method = "EE"), transf = exp)
+tibble::tibble(Trial = big3, Population = c("Age ≥ 75, STEMI or NSTEMI", "STEMI", "Mostly STEMI"),
+               Guidance = c("Physiology", "Angiography", "FFR"),
+               RR = f2(sapply(big3, rr_of)), Weight = pct(w[big3] / 100)) |>
+  kable(align = "lllcc")
+```
+
+Three large trials carry `r pct(sum(w[big3]) / 100)` of the weight: COMPLETE [@mehta2019complete], FIRE [@biscaglia2023fire] and FULL REVASC [@bohm2024fullrevasc]. FIRE and FULL REVASC point in opposite directions. The three alone give RR `r ci_t(b3$pred, b3$ci.lb, b3$ci.ub)`; all trials except FIRE give `r ci_t(no_fire$pred, no_fire$ci.lb, no_fire$ci.ub)`. The authors' own STEMI-only analysis, which in effect drops FIRE, gave RR 0.91 (0.78 to 1.05) [@reddy2024revasc], and they attributed the loss of significance to the smaller sample size. But dropping FIRE removes only 13% of the patients, and the *point estimate* moves from 0.85 to 0.91: the pooled result depends on one trial.
+
+There are good reasons to examine the result without FIRE. It is the only trial restricted to patients aged 75 or more, about two-thirds of them with NSTEMI, whereas the others enrolled mostly younger patients with STEMI; pooling assumes these effects are exchangeable. It is the most influential trial and shows the largest benefit of the three. And death was not its primary outcome but one component of a composite of death, MI, stroke and ischaemia-driven revascularization [@biscaglia2023fire]; a 29% reduction in mortality within a year is large for a strategy that acts mainly by preventing MI, and was not seen in COMPLETE or FULL REVASC. Removing the most influential and most clinically different trial is a routine sensitivity analysis (@sec-hetero-loo).
+
+```{r}
+#| label: fig-audit-l1o
+#| fig-cap: "Pooled RR omitting each trial in turn, with Wald (left) and HKSJ (right, as published) 95% CIs. The point estimates are identical; only the intervals differ. Red: interval excludes 1."
+#| fig-width: 11
+#| fig-height: 5.2
+l1o    <- leave1out(m_z,  transf = exp)        # Wald intervals
+l1o_kh <- leave1out(m_kh, transf = exp)        # HKSJ intervals, same omissions
+l1o_both <- bind_rows(
+  tibble::tibble(method = "Wald z 95% CI", study = dat$study, est = l1o$estimate,
+                 lo = l1o$ci.lb, hi = l1o$ci.ub, p = l1o$pval),
+  tibble::tibble(method = "HKSJ 95% CI (as published)", study = dat$study, est = l1o_kh$estimate,
+                 lo = l1o_kh$ci.lb, hi = l1o_kh$ci.ub, p = l1o_kh$pval)) |>
+  mutate(method = forcats::fct_inorder(method),
+         study  = forcats::fct_reorder(paste("without", study), est),   # same order in both panels
+         sig    = hi < 1)
+ggplot(l1o_both, aes(est, study, colour = sig)) +
+  geom_vline(xintercept = 1, colour = "grey40") + geom_vline(xintercept = p_z$pred, colour = navy, linetype = 2) +
+  geom_linerange(aes(xmin = lo, xmax = hi)) + geom_point(size = 2) +
+  facet_wrap(~ method) +
+  scale_colour_manual(values = c(`FALSE` = navy, `TRUE` = red), guide = "none") +
+  labs(x = "Pooled RR omitting one trial (REML)", y = NULL) +
+  theme(strip.text = element_text(face = "bold"))
+n_sig <- tapply(l1o_both$p < 0.05, l1o_both$method, sum)
+```
+
+Omitting FULL REVASC, which favours culprit-only treatment, makes the result clearly "significant"; omitting FIRE removes most of the effect. With Wald intervals `r n_sig[1]` of the 15 omissions reach *P* < 0.05; with HKSJ, `r n_sig[2]` of 15. The point estimates are identical in the two panels, so the count says more about how the interval is built, and where the full result sits relative to 0.05, than about the influence of any one trial. Only FIRE and FULL REVASC really move the estimate. Why does HKSJ, usually the wider interval, flag more omissions? Its interval is $\hat\mu \pm t_{k-1}\sqrt{q}\,\text{SE}$. The $t$ multiplier (2.16 with 13 degrees of freedom, against 1.96) widens it, but *q* is below 1 for every omission (0.62 to 0.74), and $\sqrt{q}$ narrows it more, so here the HKSJ intervals are about 5% to 13% narrower than the Wald intervals. With the full result sitting at the 0.05 line, that is enough to turn most omissions "significant". The panels do not compare two models: the model and the estimates are the same, and only the interval differs. With the truncated HKSJ interval, which sets *q* to 1 when it falls below 1, only one omission reaches *P* < 0.05.
+
+```{r}
+#| label: fig-audit-cumul
+#| fig-cap: "Cumulative meta-analysis in order of publication (REML, HKSJ, as published). Red: P < 0.05."
+#| fig-width: 7
+#| fig-height: 4.6
+o   <- order(dat$year, dat$n1i + dat$n2i)
+pos <- integer(length(o)); pos[o] <- seq_along(o)   # each trial's place in publication order
+cmk <- cumul(m_kh, order = pos, transf = exp)        # metafor >= 3: 'order' is a sort key, not a permutation
+cum_df <- tibble::tibble(step = seq_along(o), study = dat$study[o], year = dat$year[o],
+                         est = cmk$estimate, lo = cmk$ci.lb, hi = cmk$ci.ub, p = cmk$pval) |> filter(step >= 4)
+cum_df |>
+  mutate(lab = factor(paste0("+ ", study, " (", year, ")"), levels = rev(paste0("+ ", study, " (", year, ")")))) |>
+  ggplot(aes(est, lab, colour = p < 0.05)) +
+  geom_vline(xintercept = 1, colour = "grey40") +
+  geom_linerange(aes(xmin = pmax(lo, 0.38), xmax = pmin(hi, 1.6))) + geom_point(size = 2) +   # pmax/pmin clip wide early CIs instead of dropping them
+  scale_colour_manual(values = c(`FALSE` = navy, `TRUE` = red), guide = "none") +
+  scale_x_continuous(limits = c(0.38, 1.6)) +
+  labs(x = "Cumulative pooled RR", y = NULL)
+cs <- \(s) cum_df[cum_df$study == s, ]
+```
+
+The cumulative analysis shows that the pooled result never reached *P* < 0.05 until 2023: after COMPLETE (2019) the RR was `r f2(cs("COMPLETE")$est)` with *P* = `r f3(cs("COMPLETE")$p)`. FIRE, a large trial favouring complete revascularization, took it to `r f2(cs("FIRE")$est)` (*P* = `r f3(cs("FIRE")$p)`). The last trial, FULL REVASC, with an RR *against* complete revascularization, pulled the estimate back to `r f2(cs("FULL REVASC")$est)` and *P* up to `r f3(cs("FULL REVASC")$p)`, still below 0.05 with HKSJ but not with a Wald interval (*P* = `r f3(m_z$pval)`). The "first time" claim therefore rests on one trial and one interval method, and the most recent evidence weakened it rather than strengthened it.
+
+One caution about how `cumul()` is called. In current versions of `metafor` the `order` argument is a variable to sort by, not a list of positions, so passing the output of `order()` silently scrambles the sequence (a warning is given only for an inline `order()` call). Check that the study labels in the result come out in the order you intended.
+
+The paper is also internally inconsistent. In its own network analyses, every way of *doing* complete revascularization (immediate or staged, angiography- or physiology-guided) had a non-significant effect on mortality, with RRs from 0.77 to 0.87 and upper limits from 1.04 to 1.08 [@reddy2024revasc]. Only the pooled category "complete revascularization" crossed *P* < 0.05, and only with HKSJ. A conclusion that holds for a category but for none of its members should be stated with great caution.
+
+## A Bayesian re-analysis {#sec-audit-bayes}
+
+A clinician wants to know how probable it is that complete revascularization reduces mortality, how probable a reduction large enough to matter is, and what to expect in their own setting. A *P* value answers none of these directly; a posterior distribution answers all three, and it averages over the uncertainty in τ instead of plugging in one estimate (@sec-bayes-ma). The model is the same random-effects model, with $\mu \sim N(0, 1)$, which puts 95% of prior mass on RRs from 0.14 to 7, and τ ∼ half-N(0, 0.5), which allows anything from no heterogeneity to large heterogeneity [@rover2021prior]:
+
+```{r}
+#| label: audit-brms
+#| eval: false
+library(brms)
+fit_nn <- brm(yi | se(sei) ~ 1 + (1 | study), data = es,
+              prior = c(prior(normal(0, 1), class = Intercept), prior(normal(0, 0.5), class = sd)),
+              iter = 6000, warmup = 1000, chains = 4, seed = 2026, control = list(adapt_delta = 0.99))
+d <- as_draws_df(fit_nn)          # columns b_Intercept (mu) and sd_study__Intercept (tau)
+```
+
+The 20,000 posterior draws from this model, and from three sensitivity models described below, are stored with the book:
+
+```{r}
+#| label: audit-post
+draws <- read.csv("data/ch23/revasc_draws.csv")
+main  <- filter(draws, model == "main"); mu <- main$mu; tau <- main$tau
+set.seed(2026)
+theta_new <- rnorm(length(mu), mu, tau)                     # true log RR in a new setting
+q_rr <- \(x) exp(quantile(x, c(0.5, 0.025, 0.975)))
+mu_q <- q_rr(mu); new_q <- q_rr(theta_new)
+round(c(P_benefit = mean(mu < 0), P_RR_below_0.9 = mean(mu < log(0.9)),
+        P_RR_below_0.8 = mean(mu < log(0.8)), P_new_benefit = mean(theta_new < 0)), 2)
+```
+
+```{r}
+#| label: fig-audit-post
+#| fig-cap: "Left: posterior for the pooled mean RR of death. Right: predictive distribution of the true RR in a new setting. Shading: reduction of at least 10% (dark), smaller reduction (light), harm (red)."
+#| fig-width: 10
+#| fig-height: 4
+panel_lab <- c(mu = "A. Pooled mean effect", new = "B. True effect in a new setting")
+dens_df <- function(x, from, to, which) {
+  d <- density(exp(x), from = from, to = to, n = 1024)
+  tibble::tibble(x = d$x, y = d$y, panel = panel_lab[[which]])
+}
+dd <- bind_rows(dens_df(mu, 0.55, 1.35, "mu"), dens_df(theta_new, 0.4, 1.7, "new")) |>
+  mutate(zone = case_when(x < 0.9 ~ "a", x < 1 ~ "b", TRUE ~ "c"), panel = factor(panel, levels = panel_lab))
+probs <- tibble::tibble(panel = factor(rep(panel_lab, each = 3), levels = panel_lab), zone = rep(c("a", "b", "c"), 2),
+  p = c(mean(mu < log(0.9)), mean(mu >= log(0.9) & mu < 0), mean(mu >= 0),
+        mean(theta_new < log(0.9)), mean(theta_new >= log(0.9) & theta_new < 0), mean(theta_new >= 0)),
+  x = rep(c(0.6, 0.95, 1.3), 2)) |>
+  mutate(lab = paste0(c("RR < 0.90", "0.90 to 1", "RR > 1"), "\n", sprintf("P = %.2f", p)))
+ymax <- max(dd$y)
+ggplot(dd, aes(x, y)) +
+  geom_area(aes(fill = zone), alpha = 0.85) + geom_vline(xintercept = 1, colour = "grey30") +
+  geom_label(data = probs, aes(x = x, y = ymax * 1.18, label = lab, colour = zone), size = 3.3,
+             label.size = 0, fill = "white") +
+  facet_wrap(~ panel, nrow = 1) +
+  scale_fill_manual(values = c(a = navy, b = "#9DB6D9", c = red), guide = "none") +
+  scale_colour_manual(values = c(a = navy, b = "#4A7AB8", c = red), guide = "none") +
+  scale_y_continuous(limits = c(0, ymax * 1.3)) +
+  labs(x = "Relative risk of death, complete vs culprit-only", y = "Posterior density")
+```
+
+For the **pooled mean**, the question for guidelines, the posterior RR is `r ci_t(mu_q[1], mu_q[2], mu_q[3])`, P(any benefit) = `r f2(mean(mu < 0))`, P(reduction ≥ 10%) = `r f2(mean(mu < log(0.9)))` and P(reduction ≥ 20%) = `r f2(mean(mu < log(0.8)))`. A benefit is probable; a benefit of 10% or more is likely but far from certain.
+
+Two features may surprise. First, the credible interval is *wider* than the Wald interval (posterior SD of μ `r f3(sd(mu))` vs Wald SE `r f3(m_z$se)`), because the posterior averages over all plausible τ (posterior median `r f2(median(tau))`) instead of plugging in the REML estimate of `r f2(sqrt(m_z$tau2))`; so P(benefit) is slightly *lower* than the Wald-based 1 − *P*/2 = `r f2(1 - m_z$pval / 2)`. Second, P(any benefit) = `r f2(mean(mu < 0))` is consistent with an upper credible limit of `r f2(mu_q[3])`: 2.5% of the posterior lies above `r f2(mu_q[3])`, and the band from 1.00 to `r f2(mu_q[3])` is only `r f2(log(mu_q[3]) / sd(mu))` posterior SDs wide, in the tail, so it holds just `r pct(mean(mu >= 0 & mu < log(mu_q[3])), 1)`.
+
+For a **new setting**, which adds the between-setting spread τ, the predictive RR is `r ci_t(new_q[1], new_q[2], new_q[3])` and P(benefit) = `r f2(mean(theta_new < 0))`: in about 1 in `r round(1 / mean(theta_new >= 0))` new settings the true effect would be harmful. This is the Bayesian counterpart of the prediction interval and, like the correctly computed PI, it includes harm.
+
+### Are the conclusions robust? {#sec-audit-sens}
+
+We varied the prior on τ (half-normal with scale 0.25, expecting little heterogeneity, or 1, allowing a lot) and the likelihood: an **arm-based Poisson model** uses the raw deaths in each arm with a log(*n*) offset, so the two trials with a zero cell need no 0.5 correction:
+
+```{r}
+#| label: audit-arm
+#| eval: false
+long <- dat |> transmute(study, e_1 = ai, n_1 = n1i, e_0 = ci, n_0 = n2i) |>
+  pivot_longer(-study, names_to = c(".value", "trt"), names_sep = "_") |>
+  mutate(trt = as.numeric(trt) - 0.5)                         # +/- 0.5 coding
+fit_arm <- brm(e ~ 0 + factor(study) + trt + (0 + trt | study) + offset(log(n)), family = poisson(),
+               data = long, prior = c(prior(normal(0, 1), class = b, coef = trt),
+                                      prior(normal(-3, 2), class = b), prior(normal(0, 0.5), class = sd)),
+               iter = 6000, warmup = 1000, chains = 4, seed = 2026, control = list(adapt_delta = 0.99))
+```
+
+```{r}
+#| label: tbl-audit-sens
+#| tbl-cap: "Pooled mean and new-setting relative risks of death under four Bayesian analyses."
+lab_m <- c(main = "Main: τ ~ half-N(0.5)", tau025 = "τ ~ half-N(0.25)", tau1 = "τ ~ half-N(1)",
+           arm = "Arm-based Poisson, raw counts")
+ci_x <- \(v) ci_t(exp(median(v)), exp(quantile(v, .025)), exp(quantile(v, .975)))
+draws |> group_by(model) |>
+  group_modify(\(d, ...) { set.seed(2026); xn <- rnorm(nrow(d), d$mu, d$tau)
+    tibble::tibble(`Pooled mean RR (95% CrI)` = ci_x(d$mu), `P(RR < 1)` = f2(mean(d$mu < 0)),
+                   `New-setting RR (95% PrI)` = ci_x(xn), `P(new RR < 1)` = f2(mean(xn < 0))) }) |>
+  ungroup() |> mutate(Analysis = lab_m[model], model = match(model, names(lab_m))) |>
+  arrange(model) |> select(Analysis, everything(), -model) |> kable(align = "lcccc")
+```
+
+All four analyses agree on the pooled mean: a probable benefit, P about 0.95. In a new setting a benefit is likely, but harm cannot be excluded under any of them; even a fourfold change in the prior scale for τ changes little, because with 15 trials, three of them large, the data rather than the prior determine τ.
+
+## What does it mean for patients? {#sec-audit-absolute}
+
+A relative risk says nothing about deaths prevented until it is applied to a baseline risk. Pooling the culprit-only arms gives a crude baseline risk, roughly over two years given the trials' follow-up; but trial baseline risks vary widely, from COMPARE-ACUTE's low-risk patients to FIRE's elderly ones.
+
+```{r}
+#| label: audit-absolute
+cer <- sum(dat$ci) / sum(dat$n2i); r0 <- dat$ci / dat$n2i
+arr <- cer * (1 - exp(mu))                                   # one ARR per posterior draw
+arr_q <- quantile(arr, c(0.5, 0.025, 0.975))
+rd <- escalc(measure = "RD", ai = ai, n1i = n1i, ci = ci, n2i = n2i, data = dat)
+m_rd <- rma(yi, vi, data = rd, method = "REML")
+c(baseline = cer, min_r0 = min(r0), max_r0 = max(r0)) |> round(3)
+# pooled risk difference per 100 patients, with 95% CI and P
+round(c(RD_per_100 = 100 * coef(m_rd)[[1]], lower = 100 * m_rd$ci.lb,
+        upper = 100 * m_rd$ci.ub, P = m_rd$pval), 3)
+```
+
+At the average baseline risk of `r pct(cer, 1)`, the absolute risk reduction is `r pct(arr_q[1], 1)` (95% CrI `r pct(arr_q[2], 1)` to `r pct(arr_q[3], 1)`), about `r round(1 / arr_q[1])` patients treated to prevent one death over about two years. The same RR prevents about 1 death per `r round(1 / (0.03 * (1 - exp(median(mu)))))` patients at a 3% baseline risk, and 1 per `r round(1 / (0.128 * (1 - exp(median(mu)))))` at FIRE's 12.8%.
+
+Meta-analysing risk differences directly gives `r sprintf("%.1f", 100 * coef(m_rd))` per 100 (95% CI `r sprintf("%.1f", 100 * m_rd$ci.lb)` to `r sprintf("%.1f", 100 * m_rd$ci.ub)`), smaller, because the variance of a risk difference is small when risk is small, so low-risk trials get large weights: COMPARE-ACUTE carries `r sprintf("%.0f%%", weights(m_rd)[dat$study == "COMPARE-ACUTE"])` of the RD weight but `r sprintf("%.0f%%", w["COMPARE-ACUTE"])` of the RR weight. A pooled risk difference averages over very different baseline risks and applies to no particular patient; the relative effect applied to the baseline risk of the patients in front of you is usually more useful [@cochrane_handbook] (@sec-effects).
+
+### Full circle: an order-of-magnitude cost per life saved {#sec-audit-cost}
+
+@sec-hta built a full economic model. Here we make only an order-of-magnitude calculation: the incremental cost of complete revascularization divided by deaths prevented. The relative effect and baseline risk come from the data; **every cost and life-year input is an assumption for illustration**, to be replaced by local data.
+
+| Input | Distribution | Source |
+|---|---|---|
+| Pooled RR of death | 20,000 posterior draws | Bayesian model above |
+| Two-year baseline risk of death | Beta(`r sum(dat$ci)`, `r sum(dat$n2i) - sum(dat$ci)`) | Culprit-only arms |
+| Incremental cost (extra PCI, stents, physiology wire, sometimes a staged admission) | Gamma, mean CA\$8,000, SD \$3,000 | Assumption |
+| Savings from fewer repeat revascularizations | Uniform \$0 to \$1,500 | Assumption |
+| Life-years gained per death prevented | Uniform 5 to 12 | Assumption |
+
+: Inputs to the back-of-the-envelope calculation. {#tbl-audit-cost-inputs .striped}
+
+```{r}
+#| label: audit-cost
+set.seed(2026); N <- length(mu)
+p0     <- rbeta(N, sum(dat$ci), sum(dat$n2i) - sum(dat$ci))
+arr_h  <- p0 * (1 - exp(mu))                                  # deaths prevented per patient
+cost   <- rgamma(N, shape = (8000 / 3000)^2, rate = 8000 / 3000^2)
+saving <- runif(N, 0, 1500)
+ly     <- runif(N, 5, 12)
+cpd    <- ifelse(arr_h > 0, (cost - saving) / arr_h, Inf)     # $ per death prevented
+cpl    <- cpd / ly                                            # $ per life-year gained
+# medians and 95% intervals; Inf = draws in which no deaths are prevented
+cq <- \(x) { v <- quantile(x, c(0.025, 0.5, 0.975)); ifelse(is.finite(v), big(v), "Inf") }
+print(data.frame(centile = c("2.5th", "50th", "97.5th"),
+                 deaths_per_100 = round(100 * quantile(arr_h, c(0.025, 0.5, 0.975)), 1),
+                 cost_per_death = cq(cpd), cost_per_LY = cq(cpl)), row.names = FALSE)
+```
+
+```{r}
+#| label: fig-audit-cost
+#| fig-cap: "Illustrative distribution of the cost per life-year gained with complete revascularization (log scale), combining the posterior for the relative risk with assumed costs and life-years. Draws with no deaths prevented are not shown."
+#| fig-width: 9
+#| fig-height: 4
+thr <- c(50000, 100000); p_thr <- sapply(thr, \(k) mean(cpl < k))
+fin <- cpl[is.finite(cpl) & cpl > 0]
+y_top <- max(hist(log10(fin), breaks = 80, plot = FALSE)$counts)
+ggplot(tibble::tibble(cpl = fin), aes(cpl)) +
+  geom_histogram(bins = 80, fill = navy, alpha = 0.8) +
+  geom_vline(xintercept = thr, colour = red, linetype = "dashed") +
+  annotate("label", x = thr * c(1 / 1.08, 1.08), y = y_top * 1.12, hjust = c(1, 0), size = 3.5,
+           label.size = 0, fill = "white", lineheight = 0.95,
+           label = sprintf("$%sk per LY\nP(below) = %.2f", thr / 1000, p_thr)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05)), limits = c(0, y_top * 1.25)) +
+  scale_x_log10(labels = scales::label_dollar(), breaks = c(1e4, 3e4, 1e5, 3e5, 1e6, 3e6)) +
+  coord_cartesian(xlim = c(1e4, 5e6)) +
+  labs(x = "Cost per life-year gained (CA$, log scale)", y = "Draws")
+```
+
+About `r sprintf("%.1f", 100 * median(arr_h))` deaths are prevented per 100 patients over two years (95% interval `r sprintf("%.1f", 100 * quantile(arr_h, 0.025))` to `r sprintf("%.1f", 100 * quantile(arr_h, 0.975))`; a negative value means more deaths), at a cost of the order of \$`r big(median(cpd))` per death prevented and \$`r big(median(cpl))` per life-year gained. In `r pct(mean(arr_h <= 0))` of draws no deaths are prevented. Because that is more than 2.5%, the 95% interval for the cost per life-year runs from \$`r big(quantile(cpl, 0.025))` with **no upper limit**: when the interval for benefit includes zero, a cost *per unit of benefit* is unbounded. (An 80% interval, \$`r big(quantile(cpl, 0.1))` to \$`r big(quantile(cpl, 0.9))`, is finite but hides this.) At the trials' average risk this is borderline against a benchmark of about \$50,000 per life-year, with a spread of more than tenfold. In patients at FIRE's risk the median falls to about \$`r big(median(cpl * cer / 0.128))`; at a 3% risk it rises to about \$`r big(median(cpl * cer / 0.03))`.
+
+The calculation leaves a great deal out. It counts life-years, not QALYs, without discounting. Ignoring prevented non-fatal MIs and angina relief makes complete revascularization look worse; ignoring procedural complications, and using the pooled mean rather than the new-setting effect, make it look better. All costs are assumptions. It is an illustration of how the pieces connect, not an economic evaluation.
+
+## A fair conclusion {#sec-audit-conclusion}
+
+As published: complete revascularization following MI reduces all-cause mortality, and a statistically significant and clinically relevant 15% reduction is demonstrated for the first time.
+
+Supported by the same data: in these trials, complete revascularization was associated with a probable but uncertain reduction in all-cause mortality (RR about 0.85; 95% intervals from about 0.70 to 1.02 depending on the method). The benefit may be small, of the order of 1 death per 100 patients over two years, and depends heavily on one trial in elderly patients. In a new setting, no benefit or harm cannot be excluded. Whether it is worth its cost is unknown: a rough, illustrative calculation suggests a cost of the order of \$`r big(signif(median(cpl), 1))` per life-year gained, with a range of more than tenfold, and better estimates of the costs, and of which patients benefit most, are needed before definitive decisions.
+
+"A 15% reduction in mortality" invites the conclusion that complete revascularization is clearly good and must be pursued in every patient. The evidence is more complex and nuanced than that. The benefit may well be real and worthwhile, but its existence in a given setting, its absolute size, which patients gain most, and whether it is worth its cost all remain uncertain, and these uncertainties should be stated, considered and, where it matters, resolved by further evidence, not hidden behind a single "statistically significant" number.
+
+## Checklist: reading a "first-time significant" meta-analysis {#sec-audit-checklist}
+
+1. **Can you reproduce it?** If the methods do not say how the CI was built, try the common options.
+2. **Is the result on a knife-edge?** Do Wald, HKSJ, truncated HKSJ and common-effect analyses agree?
+3. **Is HKSJ narrowing the interval?** If *q* < 1, use the truncated version.
+4. **Is "no heterogeneity" really "unknown heterogeneity"?** Look at the CI for τ, not just I².
+5. **Does the prediction interval contain the CI?** If not, something is wrong.
+6. **Which trials carry the result?** Leave-one-out and cumulative analyses; do the large trials agree?
+7. **How probable and how large is the benefit, and at what cost?** Bayesian posterior, absolute effects and, where it matters, an economic perspective, not "*P* < 0.05".
+
+## Key points {.unnumbered}
+
+1. Audit with the authors' own data: a critique that accepts their data cannot be dismissed as a different choice of trials.
+2. The same data can be "significant" or "not significant" depending on how the interval is built; a result on a knife-edge should be reported as such.
+3. A low I² from few large trials means heterogeneity is unknown, not absent; look at the CI for τ.
+4. A prediction interval must contain the confidence interval; checking takes seconds.
+5. Leave-one-out and cumulative analyses show which trials, and which recent additions, carry a result.
+6. A Bayesian re-analysis answers the clinician's questions: how probable a benefit is, how large, and what to expect in a new setting.
+7. Absolute effects and even a rough cost calculation put a relative risk in perspective.
+
+## Exercises {.unnumbered}
+
+1. Re-run the three CI methods without the two trials with zero cells. Does the conclusion change?
+2. In @fig-audit-l1o, 3 omissions reach *P* < 0.05 with Wald intervals but 11 with HKSJ. Re-run `leave1out(m_adhoc)` (truncated HKSJ). How many reach *P* < 0.05, and why?
+3. Compute the posterior P(RR < 0.9) without FIRE, using a normal approximation to the frequentist result. How much does it change?
+4. Change the assumed incremental cost to \$4,000 (a same-sitting procedure) and to \$15,000 (a staged admission). How does P(cost per life-year < \$50,000) change?
+5. Choose a recent meta-analysis in your field and apply the checklist.
+
+## Further reading {.unnumbered}
+
+- @reddy2024revasc, the meta-analysis audited here, and the three large trials [@mehta2019complete; @biscaglia2023fire; @bohm2024fullrevasc].
+- @jackson2017hk on when the HKSJ interval is too narrow.
+- @riley2011 and @inthout2016pi on prediction intervals.
+- @gelman2006difference on the difference between "significant" and "not significant".

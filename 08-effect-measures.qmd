@@ -1,0 +1,419 @@
+# Effect Measures {#sec-effects}
+
+```{r}
+#| label: setup-ch08
+#| include: false
+source("_common.R")
+library(tidyr)
+suppressPackageStartupMessages({
+  library(metafor)
+  library(survival)
+  library(epiR)
+})
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- explain why a meta-analysis needs an estimate and its variance from each study, and why effect sizes rather than *P* values are combined;
+- compute the risk difference, risk ratio, odds ratio and number needed to treat, with their standard errors, by hand and with `epiR` and `metafor`;
+- explain when the odds ratio and risk ratio diverge, why the odds ratio is not collapsible, and how relative and absolute measures behave as baseline risk changes;
+- compute mean differences and standardised mean differences (Cohen's *d*, Hedges' *g*), handle paired designs, and pool correlations on Fisher's *z* scale;
+- interpret a hazard ratio, check the proportional hazards assumption, and recognise when a single hazard ratio misleads;
+- choose and report an effect measure appropriate to the outcome and the decision.
+
+**R packages:** `dplyr`, `tidyr`, `ggplot2`, `metafor`, `epiR`, `survival`, `knitr`.
+:::
+
+Before results can be combined across studies they need a common currency: a statistic that captures the direction and size of the effect and can be computed from every study. @sec-data-effects showed what to extract. This chapter develops the measures themselves: how they are computed, how precisely they are estimated, how they behave, and how to choose among them. @sec-models shows how they are pooled.
+
+## What a meta-analysis needs from each study {#sec-effects-needs}
+
+Most meta-analytic methods need just two numbers from each study: an **estimate** of the effect and its **variance** (or standard error). Everything else about a study, its size, its design, its raw data, enters only through these two quantities, and the variance determines the study's weight. This "two-stage" approach treats each study's estimate as normally distributed with a known variance. That works well for large studies and is approximate for small studies, rare events and zero cells; methods that work directly from the counts (Mantel-Haenszel, Peto, binomial likelihoods) are covered in @sec-models-binary.
+
+The choice of measure is not a technicality. It determines what question the meta-analysis answers, whether pooling across studies is coherent, and how the result can be communicated.
+
+### Estimates, not *P* values {#sec-effects-estimation}
+
+A *P* value mixes two things: the size of an effect and the precision with which it was measured. For an estimate $d$ with standard error $SE_d$, the test statistic is $Z = d/SE_d$, and $|Z| > 1.96$ exactly when the 95% confidence interval $d \pm 1.96\,SE_d$ excludes the null. Testing and estimation answer the same question, but only the estimate keeps the size and the precision apart.
+
+```{r}
+#| label: z-two-studies
+two_studies <- data.frame(study = c("A", "B"), effect = c(0.50, 0.50), se = c(0.20, 0.05)) |>
+  mutate(z = effect / se, p = 2 * pnorm(-abs(z)))
+kable(two_studies, digits = c(0, 2, 2, 1, 4))
+```
+
+The two studies estimate exactly the same effect; study B is simply larger. Their *P* values cannot sensibly be compared or combined, but their estimates and standard errors can. That is the logic of meta-analysis.
+
+## Binary outcomes {#sec-effects-binary}
+
+All binary effect measures come from the same 2×2 table (@tbl-two-by-two).
+
+| | Event | No event | Total |
+|---|---|---|---|
+| Treated | $a$ | $b$ | $n_1 = a + b$ |
+| Control | $c$ | $d$ | $n_0 = c + d$ |
+
+: Notation for a two-arm trial with a binary outcome. {#tbl-two-by-two .striped}
+
+With risks $p_1 = a/n_1$ and $p_0 = c/n_0$:
+
+$$
+RD = p_1 - p_0, \qquad RR = \frac{p_1}{p_0}, \qquad OR = \frac{p_1/(1-p_1)}{p_0/(1-p_0)} = \frac{ad}{bc}.
+$$
+
+### Computing the measures and their precision {#sec-effects-binary-compute}
+
+Ratio measures are skewed, so they are analysed on the log scale, where their sampling distributions are approximately normal. Their variances come from the **delta method**, which approximates the variance of a function $g(X)$ by $[g'(E[X])]^2\,\mathrm{Var}(X)$:
+
+$$
+\mathrm{Var}(\log RR) \approx \frac{1}{a} - \frac{1}{n_1} + \frac{1}{c} - \frac{1}{n_0}, \qquad
+\mathrm{Var}(\log OR) \approx \frac{1}{a} + \frac{1}{b} + \frac{1}{c} + \frac{1}{d},
+$$
+
+$$
+\mathrm{Var}(RD) = \frac{p_1(1-p_1)}{n_1} + \frac{p_0(1-p_0)}{n_0}.
+$$
+
+The approximations are good when no cell is small. For a trial in which 15 of 100 treated and 30 of 100 control patients have an event:
+
+```{r}
+#| label: binary-hand
+a <- 15; b <- 85; c <- 30; d <- 70
+n1 <- a + b; n0 <- c + d
+p1 <- a / n1; p0 <- c / n0
+
+rd    <- p1 - p0
+se_rd <- sqrt(p1 * (1 - p1) / n1 + p0 * (1 - p0) / n0)
+log_rr    <- log(p1 / p0)
+se_log_rr <- sqrt(1/a - 1/n1 + 1/c - 1/n0)
+log_or    <- log((a * d) / (b * c))
+se_log_or <- sqrt(1/a + 1/b + 1/c + 1/d)
+
+binary_ex <- tibble::tibble(
+  measure  = c("Risk difference", "Risk ratio", "Odds ratio"),
+  estimate = c(rd, exp(log_rr), exp(log_or)),
+  lower    = c(rd - 1.96 * se_rd, exp(log_rr - 1.96 * se_log_rr), exp(log_or - 1.96 * se_log_or)),
+  upper    = c(rd + 1.96 * se_rd, exp(log_rr + 1.96 * se_log_rr), exp(log_or + 1.96 * se_log_or)))
+kable(binary_ex, digits = 3)
+```
+
+The same results come from packages, which is how they are computed in practice. `epiR::epi.2by2()` works from the 2×2 table, and `metafor::escalc()` returns each study's estimate `yi` (on the log scale for ratios) and its variance `vi`, ready for pooling:
+
+```{r}
+#| label: binary-packages
+tab <- as.table(matrix(c(a, b, c, d), nrow = 2, byrow = TRUE,
+                       dimnames = list(c("Treated", "Control"), c("Event", "No event"))))
+epi_res <- epi.2by2(dat = tab, method = "cohort.count")
+epi_res$massoc.summary[1:3, ]
+
+sapply(c(RD = "RD", RR = "RR", OR = "OR"), function(m)
+  unlist(escalc(measure = m, ai = a, bi = b, ci = c, di = d)[, c("yi", "vi")]))
+```
+
+Hand calculation builds intuition and lets you check a package's output, for example when its default continuity correction for zero cells differs from what you expected.
+
+### Risk ratio or odds ratio? {#sec-effects-rr-or}
+
+In the example the risk falls from 30% to 15%: the RR is `r sprintf("%.2f", exp(log_rr))`, a 50% reduction in *risk*, while the OR is `r sprintf("%.2f", exp(log_or))`, a `r sprintf("%.0f", 100 * (1 - exp(log_or)))`% reduction in *odds*. Both are correct, but they describe different quantities, and an OR read as if it were an RR overstates the effect. The two are close only when the outcome is rare in both groups; as a rule of thumb, they diverge noticeably once risks exceed about 10% [@grimes2008odds]. Given the control risk $p_0$, an OR can be converted to the corresponding RR:
+
+$$ RR = \frac{OR}{1 - p_0 + p_0 \times OR}. $$
+
+The OR has properties that explain its popularity in meta-analysis:
+
+- **It is symmetric in the outcome.** The OR for "event" is the reciprocal of the OR for "no event", so it does not matter which way the outcome is coded. The RR lacks this property: here the RR for an event is `r sprintf("%.2f", p1 / p0)`, but the RR for remaining event-free is `r sprintf("%.2f", (1 - p1) / (1 - p0))`, not `r sprintf("%.2f", p0 / p1)`, and a meta-analysis of RRs can give different conclusions depending on which outcome is analysed [@deeks2002summary].
+- **It is bounded sensibly.** Any OR is compatible with any baseline risk, whereas an RR of 2 is impossible if the control risk exceeds 50%.
+- **It is what case-control studies and logistic regression estimate.**
+
+The RR is easier to interpret and more often what readers think they are being told. Either is defensible; the choice should be pre-specified, and the result should always be translated into absolute terms.
+
+### The odds ratio is not collapsible {#sec-effects-collapse}
+
+A less familiar property of the OR matters for meta-analysis. Suppose a trial enrols equal numbers of low-risk and high-risk patients, with control risks of 20% and 60%, and treatment doubles the odds of the event in both groups. There is no confounding: risk group is balanced by randomisation.
+
+```{r}
+#| label: noncollapsible
+risk_from_or <- function(p0, or) { odds <- p0 / (1 - p0) * or; odds / (1 + odds) }
+p0_strata <- c(low = 0.2, high = 0.6)
+p1_strata <- risk_from_or(p0_strata, or = 2)
+p0_all <- mean(p0_strata); p1_all <- mean(p1_strata)
+
+collapse <- rbind(
+  "Within each stratum" = c(OR = 2, RR_low = p1_strata[[1]] / p0_strata[[1]],
+                            RR_high = p1_strata[[2]] / p0_strata[[2]]),
+  "Whole trial"         = c(OR = (p1_all / (1 - p1_all)) / (p0_all / (1 - p0_all)),
+                            RR_low = p1_all / p0_all, RR_high = p1_all / p0_all))
+round(collapse, 2)
+```
+
+The OR is 2 in each stratum but `r sprintf("%.2f", collapse[2, "OR"])` in the trial as a whole, even though nothing is confounded. The OR is **non-collapsible**: the marginal (unadjusted) OR is not an average of the conditional ones. The RR is collapsible: the whole-trial RR of `r sprintf("%.2f", collapse[2, "RR_low"])` lies between the stratum RRs. Hazard ratios are also non-collapsible. Two practical consequences follow. First, in a randomised trial, adjusting an OR or HR for prognostic covariates changes the estimate even without confounding, because the adjusted and unadjusted analyses estimate different quantities; the adjusted estimate is further from 1. Second, a meta-analysis that mixes adjusted and unadjusted ORs or HRs combines estimates of different quantities, and the review should say which it used and why.
+
+### Absolute effects: risk difference and NNT {#sec-effects-rd}
+
+The risk difference is the measure that matters for decisions: how many events a treatment prevents (or causes) per 100 or 1000 people treated. Its reciprocal is the **number needed to treat** (NNT), here 1/`r sprintf("%.2f", abs(rd))` ≈ `r ceiling(1 / abs(rd))`. Conventionally the NNT is rounded up. Two cautions apply. The NNT refers to a specific follow-up period, which must be stated. And when the confidence interval for the RD includes zero, the interval for the NNT runs through infinity, from a number needed to treat to benefit to a number needed to harm, so it should be reported with care, or the RD reported instead.
+
+The absolute effect depends on baseline risk. With the same RR of 0.5:
+
+```{r}
+#| label: nnt-baseline
+nnt_tab <- tibble::tibble(baseline_risk = c(0.30, 0.10, 0.02)) |>
+  mutate(rd = baseline_risk * (0.5 - 1), nnt = ceiling(1 / abs(rd)))
+kable(nnt_tab, digits = 3, col.names = c("Baseline risk", "Risk difference", "NNT"))
+```
+
+### Which measure is stable across studies? {#sec-effects-stability}
+
+If a treatment's effect were constant on the RR scale, studies in populations with different baseline risks would show different RDs and ORs (@fig-baseline-risk). The RD would then appear heterogeneous across studies purely because baseline risks differ.
+
+```{r}
+#| label: fig-baseline-risk
+#| fig-cap: "Risk difference and odds ratio when the risk ratio is constant at 0.50, as baseline (control) risk varies."
+#| fig-width: 8
+#| fig-height: 4
+tibble::tibble(p0 = seq(0.01, 0.6, by = 0.01)) |>
+  mutate(`Risk ratio` = 0.5,
+         `Odds ratio` = (0.5 * p0 / (1 - 0.5 * p0)) / (p0 / (1 - p0)),
+         `Risk difference` = p0 * (0.5 - 1)) |>
+  pivot_longer(-p0, names_to = "measure", values_to = "value") |>
+  ggplot(aes(p0, value, colour = measure)) +
+  geom_line(linewidth = 1.1) +
+  scale_colour_manual(values = c("Risk ratio" = "#041E42", "Odds ratio" = "#F28E2B",
+                                 "Risk difference" = "#C8102E"), name = NULL) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Baseline (control) risk", y = "Value of the measure") +
+  theme(legend.position = "top")
+```
+
+Which measure is actually constant is an empirical question. In an empirical comparison across meta-analyses from 551 systematic reviews, the RR and OR were on average more consistent across trials than the RD, with no difference on average between the RR and the OR [@deeks2002summary]. This supports the standard workflow, which the summary-of-findings tables of @sec-certainty-sof follow:
+
+1. pool on a relative scale (RR or OR);
+2. choose a baseline risk that represents the population of interest, which need not be the trials' average;
+3. convert: $RD = p_0 \times (RR - 1)$, and report the NNT for a stated period;
+4. report both: the relative effect for the synthesis, the absolute effect for the decision.
+
+::: {.callout-warning}
+## A relative effect alone is not an answer
+A pooled RR or OR without a baseline risk tells clinicians the direction of an effect but not its size for their patients. An RR of 0.5 means an NNT of 4 or of 100, depending on whom you treat.
+:::
+
+## Continuous outcomes {#sec-effects-continuous}
+
+### Mean difference {#sec-effects-md}
+
+When all studies measure the outcome on the same scale (blood pressure in mmHg, HbA1c in %), the **mean difference** (MD), $\bar X_1 - \bar X_2$, is the natural measure: its units are clinically meaningful. Its variance can be estimated allowing different SDs in the two groups, $S_1^2/n_1 + S_2^2/n_2$, or from a pooled SD, $S_p^2(1/n_1 + 1/n_2)$, which assumes equal population SDs. `metafor::escalc()` uses the first by default. The two coincide when the groups are the same size and differ otherwise:
+
+```{r}
+#| label: md-variance
+md_ex <- data.frame(m1i = 103, sd1i = 5.5, n1i = 40, m2i = 100, sd2i = 4.5, n2i = 60)
+sp2   <- with(md_ex, ((n1i - 1) * sd1i^2 + (n2i - 1) * sd2i^2) / (n1i + n2i - 2))
+c(escalc_default  = escalc(measure = "MD", m1i = m1i, sd1i = sd1i, n1i = n1i,
+                           m2i = m2i, sd2i = sd2i, n2i = n2i, data = md_ex)$vi,
+  unequal_by_hand = with(md_ex, sd1i^2 / n1i + sd2i^2 / n2i),
+  pooled_sd       = with(md_ex, sp2 * (1 / n1i + 1 / n2i))) |> round(3)
+```
+
+**Paired designs.** In crossover trials and before-after comparisons, each participant contributes both measurements. The SD of the within-person differences is $S_{\text{diff}} = \sqrt{S_1^2 + S_2^2 - 2rS_1S_2}$, where $r$ is the correlation between the two measurements, and $SE = S_{\text{diff}}/\sqrt n$:
+
+```{r}
+#| label: paired-r
+paired <- tibble::tibble(r = c(0, 0.5, 0.9, 0.99)) |>
+  mutate(sd_diff = sqrt(10^2 + 10^2 - 2 * r * 10 * 10), se_md = sd_diff / sqrt(50))
+kable(paired, digits = 2, col.names = c("Correlation r", "SD of differences", "SE of MD"),
+      caption = "Standard error of a paired mean difference with SDs of 10 and n = 50.")
+```
+
+The stronger the correlation, the more between-person variation the pairing removes. Papers often report the two means and SDs but not the correlation; treating paired data as independent ($r = 0$) overstates the uncertainty, giving the study too little weight. If $r$ is unknown, borrow it from a similar study and check the sensitivity of the results.
+
+### Standardised mean difference {#sec-effects-smd}
+
+When studies measure the same construct on different scales (different depression questionnaires or pain scales), the MDs cannot be pooled. The **standardised mean difference** (SMD) divides each by a standard deviation, putting all studies in SD units:
+
+- **Cohen's *d*** uses the pooled SD: $d = (\bar X_1 - \bar X_2)/S_p$, with $\mathrm{Var}(d) \approx \frac{n_1 + n_2}{n_1 n_2} + \frac{d^2}{2(n_1 + n_2)}$.
+- **Hedges' *g*** corrects the small-sample upward bias of *d*: $g = d \times \left(1 - \frac{3}{4(n_1 + n_2) - 9}\right)$. This is the usual choice in meta-analysis and what `escalc(measure = "SMD")` returns.
+- **Glass's Δ** divides by the control-group SD alone, appropriate when the intervention may change the variability of the outcome.
+
+```{r}
+#| label: smd-example
+escalc(measure = "SMD", m1i = m1i, sd1i = sd1i, n1i = n1i,
+       m2i = m2i, sd2i = sd2i, n2i = n2i, data = md_ex)
+```
+
+Cohen's benchmarks of 0.2, 0.5 and 0.8 for small, medium and large effects [@cohen1988] were offered as rough guides for the behavioural sciences and are no substitute for clinical judgement. The SMD has other drawbacks. It depends on how variable the study population is, so the same treatment effect gives a larger SMD in a homogeneous trial population than in a diverse one. It is hard to interpret clinically. And it should not be used when all studies share a scale. A pooled SMD can be translated back into the units of a familiar instrument by multiplying it by a typical SD of that instrument in the relevant population.
+
+### Correlations: Fisher's *z* {#sec-effects-correlation}
+
+Correlations have a skewed sampling distribution whose variance depends on the true correlation, so they are pooled on Fisher's *z* scale, $z = \tfrac12 \ln\frac{1+r}{1-r}$, with variance approximately $1/(n-3)$, and back-transformed for presentation. The `dat.molloy2014` dataset in `metafor` contains the correlations between conscientiousness and medication adherence in 16 studies [@molloy2014]:
+
+```{r}
+#| label: molloy
+molloy <- escalc(measure = "ZCOR", ri = ri, ni = ni, data = dat.molloy2014,
+                 slab = paste(authors, year, sep = ", "))
+res_molloy <- rma(yi, vi, data = molloy)
+predict(res_molloy, transf = transf.ztor)
+```
+
+```{r}
+#| label: fig-molloy-forest
+#| fig-cap: "Correlation between conscientiousness and medication adherence in 16 studies, pooled on Fisher's z scale and back-transformed [@molloy2014]."
+#| fig-width: 8
+#| fig-height: 6.5
+forest(res_molloy, atransf = transf.ztor,
+       at = transf.rtoz(c(-0.4, -0.2, 0, 0.2, 0.4, 0.6)),
+       xlab = "Correlation (r)", header = "Study")
+```
+
+The pooled correlation is `r sprintf("%.2f", predict(res_molloy, transf = transf.ztor)$pred)` (95% CI `r sprintf("%.2f", predict(res_molloy, transf = transf.ztor)$ci.lb)` to `r sprintf("%.2f", predict(res_molloy, transf = transf.ztor)$ci.ub)`), with substantial heterogeneity (I² = `r sprintf("%.0f", res_molloy$I2)`%): the prediction interval, `r sprintf("%.2f", predict(res_molloy, transf = transf.ztor)$pi.lb)` to `r sprintf("%.2f", predict(res_molloy, transf = transf.ztor)$pi.ub)`, includes no association at all.
+
+## Time-to-event outcomes {#sec-effects-tte}
+
+### The hazard ratio {#sec-effects-hr}
+
+The **hazard** at time $t$ is the instantaneous event rate among those still event-free at $t$. The **hazard ratio** (HR) compares the hazards in two groups, $HR(t) = h_1(t)/h_0(t)$. Its advantages over a risk ratio at a fixed time are that it uses all the follow-up and handles censoring. Reporting a single HR, however, assumes **proportional hazards**: that the ratio is constant over time.
+
+The `veteran` dataset in the `survival` package comes from a randomised trial of standard versus test chemotherapy in advanced lung cancer [@kalbfleisch2002]. We fit Cox models without and with adjustment for performance status (Karnofsky score) and age:
+
+```{r}
+#| label: veteran-cox
+vet <- survival::veteran |>
+  mutate(trt = factor(trt, levels = 1:2, labels = c("Standard", "Test")))
+fit_unadj <- coxph(Surv(time, status) ~ trt, data = vet)
+fit_adj   <- coxph(Surv(time, status) ~ trt + karno + age, data = vet)
+rbind(unadjusted = summary(fit_unadj)$conf.int["trtTest", c(1, 3, 4)],
+      adjusted   = summary(fit_adj)$conf.int["trtTest", c(1, 3, 4)]) |> round(2)
+```
+
+The HR moves from `r sprintf("%.2f", exp(coef(fit_unadj)))` to `r sprintf("%.2f", exp(coef(fit_adj)["trtTest"]))` with adjustment. In a randomised trial this is not removal of confounding: partly it reflects chance imbalance in performance status, and partly the non-collapsibility of the HR (@sec-effects-collapse). Neither estimate is statistically significant.
+
+### Checking proportional hazards {#sec-effects-ph}
+
+Kaplan-Meier curves make no assumption about proportionality and should be examined before any HR is trusted (@fig-veteran-km).
+
+```{r}
+#| label: fig-veteran-km
+#| fig-cap: "Kaplan-Meier survival curves for standard and test chemotherapy in the veteran lung cancer trial. The curves cross."
+#| fig-width: 7
+#| fig-height: 4.5
+km <- survfit(Surv(time, status) ~ trt, data = vet)
+tibble::tibble(time = km$time, surv = km$surv,
+               arm = rep(sub("trt=", "", names(km$strata)), km$strata)) |>
+  ggplot(aes(time, surv, colour = arm)) +
+  geom_step(linewidth = 1) +
+  scale_colour_manual(values = c(Standard = "#C8102E", Test = "#041E42"), name = NULL) +
+  labs(x = "Days", y = "Survival probability") +
+  theme(legend.position = "top")
+```
+
+The test arm does worse early and better late, so the curves cross between about 150 and 200 days. A formal check uses scaled **Schoenfeld residuals**: at each event time, the difference between the covariate value of the person who had the event and its expected value among those at risk. Under proportional hazards these show no trend with time.
+
+```{r}
+#| label: veteran-zph
+zph <- cox.zph(fit_adj)
+zph
+```
+
+```{r}
+#| label: fig-veteran-zph
+#| fig-cap: "Scaled Schoenfeld residuals against time for each covariate in the adjusted Cox model, with a smoothed trend and ±2 SE band. A trend indicates a non-proportional effect."
+#| fig-width: 10
+#| fig-height: 3.5
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+plot(zph)
+```
+
+There is no evidence against proportional hazards for treatment (P = `r sprintf("%.2f", zph$table["trt", "p"])`), but strong evidence for Karnofsky score (`r ifelse(zph$table["karno", "p"] < 0.001, "P < 0.001", sprintf("P = %.3f", zph$table["karno", "p"]))`): the prognostic effect of performance status fades with time. A model that assumes it is constant is misspecified, and the treatment HR from it should be interpreted with that in mind. The test is not perfectly sensitive, and the crossing curves are a warning that a single treatment HR summarises an effect that changes sign.
+
+When hazards are not proportional, alternatives include reporting HRs for separate periods, survival curves, or the **restricted mean survival time** (RMST), the area under the survival curve up to a chosen time, which is the average event-free time over that period [@royston2013rmst]:
+
+```{r}
+#| label: veteran-rmst
+rmst <- summary(km, rmean = 400)$table[, c("rmean", "se(rmean)")]
+rmst
+```
+
+Over 400 days, patients on standard chemotherapy lived on average `r sprintf("%.0f", rmst[1, 1])` days and those on the test drug `r sprintf("%.0f", rmst[2, 1])` days, a difference of `r sprintf("%.0f", rmst[1, 1] - rmst[2, 1])` days, which is easy to interpret and does not depend on proportional hazards.
+
+### The hazards of hazard ratios {#sec-effects-whi}
+
+The Women's Health Initiative randomised trial of combined hormone therapy reported an overall HR for coronary heart disease of 1.24 after an average of 5.2 years [@manson2003whi]. @hernan2010hazards used the trial's year-by-year results (@fig-whi) to show two problems with HRs, even in a randomised trial with no confounding.
+
+```{r}
+#| label: fig-whi
+#| fig-cap: "Hazard ratios for coronary heart disease by year of follow-up in the Women's Health Initiative trial of estrogen plus progestin. Data from Table 2 of @manson2003whi; the dashed line is the overall HR of 1.24."
+#| fig-width: 7
+#| fig-height: 3.8
+whi <- tibble::tibble(
+  year = factor(c("1", "2", "3", "4", "5", "6+"), levels = c("1", "2", "3", "4", "5", "6+")),
+  cases_ht = c(42, 38, 19, 32, 29, 28), rate_ht = c(0.50, 0.45, 0.23, 0.39, 0.41, 0.37),
+  cases_pl = c(23, 28, 15, 25, 19, 37), rate_pl = c(0.29, 0.35, 0.19, 0.32, 0.28, 0.56),
+  hr = c(1.81, 1.34, 1.27, 1.25, 1.45, 0.70),
+  lo = c(1.09, 0.82, 0.64, 0.74, 0.81, 0.42),
+  hi = c(3.01, 2.18, 2.50, 2.12, 2.59, 1.14))
+ggplot(whi, aes(year, hr)) +
+  geom_hline(yintercept = 1) +
+  geom_hline(yintercept = 1.24, linetype = "dashed", colour = "#C8102E") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), colour = "#041E42") +
+  scale_y_log10(breaks = c(0.5, 0.75, 1, 1.5, 2, 3)) +
+  labs(x = "Year of follow-up", y = "Hazard ratio (log scale)")
+```
+
+**First, the overall HR depends on the length of follow-up.** It is a weighted average of period-specific HRs that fall from `r whi$hr[1]` in year 1 to `r whi$hr[6]` after year 5. A trial stopped after one year would have reported an 80% increase in risk; a much longer trial might have reported almost none.
+
+**Second, the period-specific HRs carry a built-in selection bias.** The HR in year 6 is computed only among women who were still free of coronary disease at the start of year 6. If women vary in their susceptibility, hormone therapy removes the most susceptible women from the treated arm early, so the survivors in that arm are less susceptible than those in the placebo arm. This differential **depletion of susceptibles** can push later HRs below 1 even if the treatment is never protective for anyone.
+
+Hernán's recommendation is to report survival (or cumulative risk) curves, with adjustment where needed, which also give absolute risks directly. In year 1 the annual rates were `r sprintf("%.2f", whi$rate_ht[1])`% and `r sprintf("%.2f", whi$rate_pl[1])`%: an HR of 1.8, but an absolute difference of about two events per 1000 women per year.
+
+### Other time-to-event measures {#sec-effects-rates}
+
+For rare events over short periods the HR, RR and OR are close; with common events and long follow-up they diverge. When participants can have the outcome more than once (hospitalisations, exacerbations, seizures), an analysis of time to first event discards information, and a **rate ratio**, events per person-time in each group, modelled with Poisson or negative binomial regression to allow for overdispersion, is more appropriate. Heart failure trials increasingly report total (first and recurrent) hospitalisations this way. Rate ratios and hazard ratios estimate different quantities and should not be pooled together.
+
+## Choosing and reporting an effect measure {#sec-effects-choosing}
+
+| Outcome | Measure | Use when | Caution |
+|---|---|---|---|
+| Binary | Risk ratio | Trials and cohorts; intuitive relative effect | Depends on which outcome is analysed; bounded by baseline risk |
+| Binary | Odds ratio | Case-control studies; logistic models; outcome coding arbitrary | Overstates the RR when events are common; not collapsible |
+| Binary | Risk difference, NNT | Decisions and communication | Heterogeneous across baseline risks; state the time period |
+| Continuous, same scale | Mean difference | All studies use the same instrument | Check variance assumption for unequal groups |
+| Continuous, different scales | Standardised mean difference (Hedges' *g*) | Same construct, different instruments | Hard to interpret; depends on population variability |
+| Correlation | Fisher's *z*, back-transformed to *r* | Associations between continuous variables | Back-transform before reporting |
+| Time to event | Hazard ratio | Survival, time to first event | Proportional hazards; depends on follow-up length; not collapsible |
+| Time to event | Restricted mean survival time | Non-proportional hazards | Depends on the chosen time horizon |
+| Recurrent events | Rate ratio | Hospitalisations, exacerbations | Overdispersion |
+
+: Choosing an effect measure. {#tbl-choose-measure .striped}
+
+Good practice in reporting:
+
+- **Pre-specify** the primary effect measure in the protocol, and justify it rather than adopting whatever the studies reported.
+- For binary outcomes, report **both relative and absolute** effects, with the baseline risk on which the absolute effect is based and the time period of the NNT.
+- Report **confidence intervals**, and back-transform log-scale estimates for presentation.
+- Say whether adjusted or unadjusted estimates were pooled, and why.
+- For time-to-event outcomes, check proportional hazards, state the follow-up period, and show survival curves where possible.
+
+## Key points {.unnumbered}
+
+1. A meta-analysis combines, for each study, an estimate and its variance; effect sizes, not *P* values, are the currency.
+2. Ratio measures are analysed on the log scale; their variances come from the delta method.
+3. The OR approximates the RR only for rare outcomes; it is symmetric in the outcome coding but not collapsible, so adjusted and unadjusted ORs (and HRs) estimate different quantities.
+4. Relative effects are usually more consistent across studies than risk differences; pool on a relative scale and convert to absolute effects for a stated baseline risk.
+5. Use the MD when studies share a scale and the SMD only when they do not; account for pairing in paired designs.
+6. A single HR assumes proportional hazards and depends on the length of follow-up; check the assumption, and prefer survival curves or RMST when it fails.
+
+## Exercises {.unnumbered}
+
+1. For the four SGLT2 inhibitor trials of @sec-certainty-data, compute the RR, OR and RD for the composite outcome in each trial with `escalc()`. Which measure varies most across trials, relative to its standard error?
+2. Using the OR-to-RR conversion, find the control risk at which an OR of 0.5 corresponds to an RR of 0.6.
+3. Extend `noncollapsible` to a trial with three equally sized strata with control risks of 10%, 40% and 70%. What is the marginal OR when the conditional OR is 3?
+4. In `paired-r`, how large must *r* be for the paired SE to be half the unpaired SE?
+5. For the veteran trial, compute the RMST at 200 and at 600 days. How and why does the difference between arms change?
+6. Read the WHI report and recompute the absolute difference in coronary events per 1000 women for each year of follow-up from @fig-whi. Does the absolute picture tell the same story as the HRs?
+
+## Further reading {.unnumbered}
+
+- @higgins_ch6: Chapter 6 of the *Cochrane Handbook*, on choosing effect measures and computing estimates.
+- @deeks2002summary on the empirical properties of RR, OR and RD in meta-analysis; @grimes2008odds on odds and odds ratios.
+- @borenstein2009, Chapters 4 to 7, for effect-size formulas.
+- @hernan2010hazards on the hazards of hazard ratios; @royston2013rmst on RMST.
+- @viechtbauer2010 for `metafor`, whose `escalc()` computes all of the measures in this chapter.

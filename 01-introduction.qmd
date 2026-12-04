@@ -1,0 +1,533 @@
+# Why Knowledge Synthesis? {#sec-intro}
+
+```{r}
+#| label: setup-ch01
+#| include: false
+source("_common.R")
+```
+
+::: {.callout-note}
+## Learning objectives
+By the end of this chapter you should be able to:
+
+- explain why a single study is rarely enough to guide practice, and what systematic reviews and meta-analyses add;
+- distinguish a systematic review from a narrative review, and describe the main steps in conducting one;
+- translate a PICO question into a precise **estimand**;
+- describe the main threats to a review's validity: heterogeneity, bias in the primary studies, and bias in the review process;
+- explain why this book takes a quantitative, Bayesian-friendly and code-based approach.
+:::
+
+## One study is a start, not the answer {#sec-intro-why}
+
+*Knowledge synthesis* has two components (@fig-synthesis). A **systematic review** finds, selects and appraises all the studies that address a question, using methods set out in advance. A **meta-analysis** combines their results statistically. A systematic review need not include a meta-analysis (sometimes the studies are too different to combine), and a meta-analysis without a systematic review behind it is just an average of whatever studies the authors happened to choose.
+
+![The two components of knowledge synthesis.](images/ch01/L1_synthesis.png){#fig-synthesis width="45%" fig-alt="Diagram: knowledge synthesis branches into systematic review and meta-analysis."}
+
+Why do we need synthesis at all? Because single studies are often too small to answer the questions that matter, especially questions about harms; because results conflict; because the evidence base keeps growing; and because the details of how individual studies were done, and reported, can change their meaning entirely. The story of rofecoxib illustrates all of these points.
+
+### A case study: rofecoxib (Vioxx) {#sec-intro-vioxx}
+
+Rofecoxib, a selective COX-2 inhibitor, was marketed as an anti-inflammatory drug with fewer gastrointestinal side effects than older non-steroidal anti-inflammatory drugs (NSAIDs). The VIGOR trial, published in 2000, confirmed the gastrointestinal advantage over naproxen but also found four to five times as many myocardial infarctions with rofecoxib (0.4% vs 0.1%) [@bombardier2000vigor].
+
+How should that signal be interpreted? In 2001 the manufacturer's scientists published a pooled analysis of 23 phase IIb to V trials, more than 28 000 patients and 14 000 patient-years [@konstam2001]. Its headline results(@fig-konstam) were (incorrectly!) interpreted as being very reassuring (@fig-conclusions): compared with placebo and non-naproxen NSAIDs, the risk of rofecoxib was interpreted as being not increased (0.84 (95% CI 0.51 to 1.38), 0.79 (0.40 to 1.55), respectively. Only against naproxen was rofecoxib statistically worse, 1.69 (1.07 to 2.69), and the authors concluded that this difference was "likely the result of the antiplatelet effects" of naproxen.
+
+![Conclusions [@konstam2001].](images/ch01/vioxx3.png){#fig-conclusions width="85%" fig-alt="Abstract conclusions: no evidence for an excess of CV events for rofecoxib relative to placebo or non-naproxen NSAIDs; differences versus naproxen likely due to its antiplatelet effects."}
+
+```{r}
+#| label: fig-konstam
+#| fig-cap: "Main results of the 2001 pooled analysis of rofecoxib trials: relative risk of the combined end point of cardiovascular, haemorrhagic and unknown deaths, non-fatal myocardial infarction and non-fatal stroke. Squares are sized by patient-years. Data from @konstam2001."
+#| fig-alt: "Forest plot of three comparisons: rofecoxib vs placebo 0.84, vs non-naproxen NSAIDs 0.79, vs naproxen 1.69."
+#| fig-width: 8.5
+#| fig-height: 3.2
+#| out-width: "90%"
+#| code-fold: true
+#| code-summary: "Show the code"
+konstam <- tibble::tribble(
+  ~comparison,                        ~rr,  ~lo,  ~hi,  ~pyears,
+  "Rofecoxib vs placebo",              0.84, 0.51, 1.38, 3867,
+  "Rofecoxib vs non-naproxen NSAIDs",  0.79, 0.40, 1.55, 2918,
+  "Rofecoxib vs naproxen",             1.69, 1.07, 2.69, 8364) |>
+  mutate(comparison = factor(comparison, levels = rev(comparison)),
+         label = sprintf("%.2f (%.2f to %.2f)", rr, lo, hi))
+ggplot(konstam, aes(x = rr, y = comparison)) +
+  geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.15, linewidth = 0.8) +
+  geom_point(aes(size = pyears), shape = 15, colour = "#041E42") +
+  geom_text(aes(x = 4.2, label = label), hjust = 0, size = 3.8) +
+  annotate("text", x = c(0.93, 1.07), y = 3.55, hjust = c(1, 0),
+           label = c("\u2190 Lower risk with rofecoxib", "Higher risk with rofecoxib \u2192"),
+           size = 3.5, colour = "grey30") +
+  annotate("text", x = 4.2, y = 3.55, hjust = 0, label = "RR (95% CI)", size = 3.8, fontface = "bold") +
+  scale_x_log10(breaks = c(0.25, 0.5, 1, 2, 4), labels = c("0.25", "0.5", "1", "2", "4"), limits = c(0.25, 9)) +
+  scale_size_area(max_size = 7, guide = "none") +
+  coord_cartesian(clip = "off") +
+  labs(x = "Relative risk (log scale)", y = NULL) +
+  theme_minimal(base_size = 13) + theme(panel.grid.minor = element_blank(), panel.grid.major.y = element_blank())
+```
+
+Three features of this analysis deserve a closer look, and none is visible from the headline.
+
+**The intervals are wide.** "No evidence for an excess" against placebo rests on a 95% CI running from a 49% reduction to a 38% increase in risk. This introduces a recurrent misinterpretation of data: confusing absence of evidence with evidence of absence [@Altman_95] (@sec-intro-quant).
+
+**The explanation was untested.** The naproxen hypothesis may seem plausible, but was there evidence that naproxen prevents myocardial infarction? A PubMed search for "myocardial infarction AND naproxen", restricted to publications before VIGOR, retrieves nothing (@fig-pubmed). The cardioprotective effect of naproxen was a hypothesis invoked to explain away an inconvenient result.
+
+![A PubMed search for evidence that naproxen prevents myocardial infarction, limited to publications before March 2000, returns no items.](images/ch01/vioxx5.png){#fig-pubmed width="75%" fig-alt="Screenshot of PubMed showing 'No items found'."}
+
+**The small print matters.** The paper was received on 2 October 2001 and accepted the following day; most of its authors were employees or paid consultants of the manufacturer (@fig-smallprint). Neither fact makes the analysis wrong. Both are reasons to read it with particular care.
+
+![Dates and disclosures from the pooled analysis [@konstam2001].](images/ch01/vioxx4.png){#fig-smallprint width="75%" fig-alt="Footnotes showing received October 2 2001, accepted October 3 2001, published online October 15 2001, and author affiliations with Merck."}
+
+An independent meta-analysis published in *JAMA* in August 2001 had already raised "a cautionary flag" about cardiovascular risk with COX-2 inhibitors [@mukherjee2001] ands it would seem that the sponsor needed to quickly assuage any concerns and this was abetted by academics, peer reviewers and journal editors.      
+
+Rofecoxib was eventually withdrawn for saferty concerns in September 2004, after a placebo-controlled trial of colorectal adenoma prevention again showed an excess of cardiovascular events. Two cumulative meta-analyses later showed that the harm could have been detected years earlier [@juni2004; @ross2009]. Ross and colleagues, using trial data released through litigation, pooled 30 placebo-controlled trials with more than 17 000 patients (@tbl-ross, @fig-ross). Ordered by date, the cumulative relative risk was above 1 from the earliest trials, and its confidence interval excluded 1 from early 2002, more than two years before the withdrawal.
+
+```{r}
+#| label: tbl-ross
+#| tbl-cap: "Placebo-controlled rofecoxib trials of 4 weeks or longer conducted by the manufacturer, as listed by @ross2009 (Table 1). Trials 098/103 and 120/121 were reported together, so the 28 rows cover 30 trials. LPO: last patient out."
+#| code-fold: true
+#| code-summary: "Show the data"
+rofecoxib_trials <- tribble(
+  ~source,                                ~trial,       ~indication,                      ~dose_mg,          ~weeks, ~lpo,
+  "Ehrich et al, 1999",                   "010",        "Osteoarthritis",                 "25 and 125",       6,     "1996-02-08",
+  "Ehrich et al, 2001",                   "029",        "Osteoarthritis",                 "12.5, 25 and 50",  6,     "1997-02-05",
+  "Saag et al, 2000",                     "033",        "Osteoarthritis",                 "12.5 and 25",      6,     "1997-11-18",
+  "Day et al, 2000",                      "040",        "Osteoarthritis",                 "12.5 and 25",      6,     "1998-01-01",
+  "Laine et al, 1999",                    "044",        "Osteoarthritis",                 "25 and 50",       24,     "1998-02-18",
+  "Hawkey et al, 2000",                   "045",        "Osteoarthritis",                 "25 and 50",       24,     "1998-02-18",
+  "Truitt et al, 2001",                   "058",        "Osteoarthritis",                 "12.5 and 25",      6,     "1998-04-01",
+  "Unpublished",                          "083",        "Osteoarthritis",                 "25",              64,     "2000-02-09",
+  "Kivitz et al, 2004",                   "085",        "Osteoarthritis",                 "12.5",             6,     "1999-03-03",
+  "Weaver et al, 2006",                   "090",        "Osteoarthritis",                 "12.5",             6,     "1999-05-17",
+  "Smugar et al, 2006",                   "112",        "Osteoarthritis",                 "12.5 and 25",      6,     "2000-09-08",
+  "Smugar et al, 2006",                   "116",        "Osteoarthritis",                 "25",               6,     "2000-06-22",
+  "Laine et al, 2004",                    "136",        "Osteoarthritis",                 "25",              12,     "2002-02-05",
+  "Birbara et al, 2006",                  "219",        "Osteoarthritis",                 "12.5",             6,     "2003-11-28",
+  "Birbara et al, 2006",                  "220",        "Osteoarthritis",                 "12.5",             6,     "2003-11-24",
+  "Unpublished",                          "017",        "Rheumatoid arthritis",           "125 and 175",      6,     "1997-05-21",
+  "Schnitzer et al, 1999",                "068",        "Rheumatoid arthritis",           "25 and 50",        8,     "1998-09-10",
+  "Truitt et al, 2001 (abstract only)",   "096",        "Rheumatoid arthritis",           "12.5 and 25",     12,     "2000-07-21",
+  "Geusens et al, 2002",                  "097",        "Rheumatoid arthritis",           "25 and 50",       12,     "2000-06-06",
+  "Hawkey et al, 2003",                   "098 and 103","Rheumatoid arthritis",           "50",              12,     "2000-07-06",
+  "Thal et al, 2005",                     "078",        "Alzheimer disease",              "25",             208,     "2003-04-23",
+  "Reines et al, 2004",                   "091",        "Alzheimer disease",              "25",              52,     "2000-11-30",
+  "Unpublished",                          "126",        "Alzheimer disease",              "25",              52,     "2001-05-30",
+  "Nickel et al, 2003",                   "118",        "Chronic nonbacterial prostatitis","25 and 50",       6,     "2000-07-26",
+  "Katz et al, 2003",                     "120 and 121","Low back pain",                  "25 and 50",        4,     "2000-06-27",
+  "Bresalier et al, 2005; Baron et al, 2008", "122",    "Colorectal adenomas",            "25",             156,     "2004-09-30",
+  "Unpublished",                          "125",        "Migraine prophylaxis",           "25",              12,     "2001-06-29",
+  "Unpublished",                          "129",        "Familial adenomatous polyposis", "25",              24,     "2002-05-14"
+) |>
+  mutate(lpo = as.Date(lpo))
+
+rofecoxib_trials |>
+  arrange(lpo) |>
+  mutate(lpo = format(lpo, "%d %b %Y")) |>
+  kable(col.names = c("Source", "Trial no.", "Indication", "Rofecoxib dose (mg)",
+                      "Planned duration (wk)", "LPO"))
+```
+
+All 28 rows had placebo as the control. `r sum(rofecoxib_trials$source == "Unpublished")` of them were never published, and one appeared only as an abstract. Ordered by completion date, `r sum(rofecoxib_trials$lpo < as.Date("2001-10-01"))` had finished before the 2001 pooled analysis was submitted.
+
+@fig-ross redraws Ross and colleagues' cumulative analysis from the numbers in their Table 3. At each date, the estimate pools every trial whose data would have been available by then (three months after its last patient finished); trial 078 enters three times because interim data were sent to the FDA while it was still running. Ross and colleagues fitted Cox models to the individual patients' data. As a check, the open circles recompute each step from the published event counts and person-years alone, with a Mantel–Haenszel rate ratio. They agree closely in the early years but run somewhat lower once the large trials enter, a reminder that summary data only approximate an analysis of individual participants (Chapter 16).
+
+```{r}
+#| label: fig-ross
+#| fig-cap: "Cumulative pooled analysis of cardiovascular thrombotic events or death in the 30 placebo-controlled trials of rofecoxib, by the date each trial's data became available. Filled points and lines: rate ratio and 95% CI published by @ross2009 (red: lower limit above 1; arrows: upper limit beyond 10). Open circles: our reconstruction from the summary data."
+#| fig-alt: "Cumulative forest plot from February 1998 to September 2004: estimates above 1 throughout, with intervals narrowing and excluding 1 from 2002."
+#| fig-width: 8.5
+#| fig-height: 7.5
+#| out-width: "90%"
+#| code-fold: true
+#| code-summary: "Show the code"
+library(metafor)
+ross_cum <- tibble::tribble(
+  ~trial, ~available, ~ev_r, ~pyr_r, ~ev_p, ~pyr_p, ~rr,  ~lo,  ~hi,
+  "010", "1996-05",  2,   16,  0,    7,   NA,   NA,    NA,
+  "029", "1997-05",  3,   46,  0,   16,   NA,   NA,    NA,
+  "017", "1997-08",  1,    8,  0,    7,   NA,   NA,    NA,
+  "033", "1998-02",  1,   66,  1,    9, 2.58, 0.38,  60.8,
+  "040", "1998-04",  2,   72,  0,   11, 2.92, 0.45,  67.0,
+  "044", "1998-05",  3,  154,  0,   52, 3.96, 0.66,  87.2,
+  "045", "1998-05",  3,  157,  3,   61, 1.18, 0.41,  4.13,
+  "058", "1998-06",  1,   21,  0,    6, 1.35, 0.47,  4.77,
+  "068", "1998-12",  1,   49,  0,   24, 1.47, 0.51,  5.15,
+  "085", "1999-06",  1,   61,  0,   28, 1.58, 0.56,  5.50,
+  "090", "1999-08",  5,   56,  0,   27, 2.16, 0.79,  7.37,
+  "083", "2000-05",  0,   21,  1,   21, 1.80, 0.71,  5.40,
+  "097", "2000-09",  0,  137,  0,   62, 1.80, 0.71,  5.40,
+  "121", "2000-09",  0,   23,  0,   11, 1.80, 0.71,  5.40,
+  "116", "2000-09",  1,   54,  0,   15, 1.86, 0.74,  5.56,
+  "120", "2000-09",  1,   28,  0,   14, 1.91, 0.77,  5.62,
+  "098", "2000-10",  0,   11,  1,   12, 1.70, 0.71,  4.61,
+  "103", "2000-10",  0,   44,  0,   45, 1.70, 0.71,  4.61,
+  "096", "2000-10",  5,   97,  0,   58, 2.18, 0.93,  5.81,
+  "118", "2000-10",  0,   15,  0,    8, 2.18, 0.93,  5.81,
+  "112", "2000-12",  0,  104,  0,   15, 2.18, 0.93,  5.81,
+  "091", "2001-02", 23,  273, 20,  189, 1.43, 0.88,  2.31,
+  "078", "2001-06", 57, 1257, 46, 1478, 1.35, 1.00,  1.96,
+  "126", "2001-08", 12,  193, 11,  100, 1.32, 1.00,  1.75,
+  "125", "2001-09",  0,   23,  0,   22, 1.32, 1.00,  1.75,
+  "078", "2002-04", 78, 1148, 59, 1374, 1.39, 1.07,  1.80,
+  "136", "2002-05",  1,   95,  1,  201, 1.39, 1.07,  1.81,
+  "129", "2002-08",  0,    3,  0,    4, 1.39, 1.07,  1.81,
+  "078", "2003-07", 91, 1047, 70, 1075, 1.38, 1.08,  1.77,
+  "220", "2004-02",  0,   18,  0,    8, 1.38, 1.08,  1.77,
+  "219", "2004-02",  0,   18,  1,    8, 1.37, 1.07,  1.75,
+  "122", "2004-09", 64, 3429, 42, 3598, 1.43, 1.16,  1.76) |>
+  mutate(available = as.Date(paste0(available, "-01")), step = row_number())
+
+# Our reconstruction: at each step, a Mantel-Haenszel rate ratio over the trials
+# available so far, using the most recent data for each trial (078 was updated twice)
+mh_step <- function(k) {
+  d <- ross_cum[1:k, ] |> group_by(trial) |> slice_tail(n = 1) |> ungroup()
+  if (sum(d$ev_p) == 0) return(NA_real_)
+  fit <- rma.mh(x1i = ev_r, t1i = pyr_r, x2i = ev_p, t2i = pyr_p, data = d, measure = "IRR")
+  exp(fit$beta[1])
+}
+ross_cum$rr_mh <- sapply(ross_cum$step, mh_step)
+
+plot_df <- ross_cum |>
+  filter(!is.na(rr)) |>
+  mutate(label = paste0(format(available, "%b %Y"), " - trial ", trial),
+         label = factor(label, levels = rev(unique(label))),
+         hi_plot = pmin(hi, 10), clipped = hi > 10,
+         sig = lo > 1)
+ggplot(plot_df, aes(y = label)) +
+  geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
+  geom_segment(aes(x = lo, xend = hi_plot, yend = label, colour = sig), linewidth = 0.7,
+               arrow = NULL) +
+  geom_segment(data = filter(plot_df, clipped), aes(x = 8, xend = 10, yend = label),
+               arrow = arrow(length = unit(0.12, "cm")), colour = "grey40", linewidth = 0.7) +
+  geom_point(aes(x = rr, colour = sig, shape = "Ross et al. (subject-level Cox models)"), size = 2.4) +
+  geom_point(aes(x = rr_mh, shape = "Reconstructed from summary data (Mantel-Haenszel)"),
+             size = 2.2, colour = "grey45") +
+  scale_shape_manual(values = c(1, 16), name = NULL) +
+  scale_colour_manual(values = c(`FALSE` = "#041E42", `TRUE` = "#C8102E"), guide = "none") +
+  scale_x_log10(breaks = c(0.5, 1, 2, 5, 10), labels = c("0.5", "1", "2", "5", "10")) +
+  coord_cartesian(xlim = c(0.35, 10)) +
+  labs(x = "Cumulative rate ratio, rofecoxib vs placebo (log scale)", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", panel.grid.minor = element_blank(), panel.grid.major.y = element_blank())
+```
+
+The estimated rate ratio was above 1 at every step from 1998 onwards. By the time the first safety update was submitted to the FDA in June 2001, the lower confidence limit had reached 1.00, and from 2002 it stayed above 1, two years before the drug was withdrawn.
+
+::: {.callout-tip}
+## Lessons from rofecoxib
+- A single trial, even a large one, cannot settle questions about uncommon harms.
+- A meta-analysis is only as good as the studies it includes. Several of the trials in @tbl-ross were never published; a review needs **all** the data.
+- Read beyond the abstract: confidence intervals, the evidence for proposed explanations, and the conflicts of interest of authors and, sometimes, editors.
+- Cumulative meta-analysis, adding studies in the order they appeared, shows when the evidence became convincing.
+:::
+
+### Small errors, large consequences {#sec-intro-excel}
+
+Details matter outside medicine too. A widely cited 2010 analysis by two Harvard economists reported that countries whose public debt exceeded 90% of gross domestic product grew markedly more slowly [@reinhart2010]. It was used to justify austerity policies in several countries. In 2013 a graduate student, Thomas Herndon, tried to reproduce the result from the authors' spreadsheet and found selective exclusion of data, an unconventional weighting scheme, and a spreadsheet formula that omitted several countries [@herndon2014]. Corrected, the dramatic drop in growth at 90% largely disappeared.
+
+![The spreadsheet error identified in the reanalysis of the debt and growth data (see [Bloomberg's explainer](https://www.bloomberg.com/news/articles/2013-04-18/faq-reinhart-rogoff-and-the-excel-error-that-changed-history)). An amusing and informative YouTube video about this error, based on *The Colbert Report* and *All In with Chris Hayes*, can be found [here](https://www.youtube.com/watch?v=dPbxYsWxp8A).](images/ch01/excel_error.png){#fig-excel width="70%" fig-alt="Spreadsheet with a highlighted average formula that omits several rows."}
+
+Errors of this kind are hard to see in a spreadsheet and easy to see in a script. This is one reason every analysis in this book is written as code (@sec-intro-r).
+
+### The reproducibility problem {#sec-intro-replication}
+
+Single studies, even good ones, often fail to replicate:
+
+- Scientists at the biotechnology company Amgen could confirm the findings of only 6 of 53 "landmark" preclinical cancer studies [@begley2012].
+- The Reproducibility Project: Cancer Biology repeated 50 experiments from 23 high-impact papers; the replication effect sizes were, on average, 85% smaller than the originals [@errington2021].
+- In psychology, only 36% of 100 replications of published studies reached statistical significance, against 97% of the originals [@osc2015].
+
+For synthesis this has three consequences. A single positive trial is better regarded as hypothesis-generating than as practice-changing. Pooling studies increases precision and stability, provided the studies are sound. And explicit methods make the differences between studies visible, so they can be investigated rather than averaged away.
+
+### The evidence pyramid and its limits {#sec-intro-pyramid}
+
+The familiar evidence pyramid places case reports at the bottom, observational studies above them, randomised trials higher still, and systematic reviews at the top. It is a useful reminder that study design constrains how far a result can be trusted. But it is a heuristic, not a law:
+
+- a systematic review of biased trials is not high-quality evidence;
+- a large, carefully analysed cohort study may be more informative than a small, poorly blinded trial;
+- design is necessary but not sufficient for quality. The rofecoxib pooled analysis sat at the top of the pyramid.
+
+@fig-pyramids sets the two views side by side. **By design**, systematic reviews sit at the top because they pool the designs below them. **By conduct**, what matters is how well a study, or a review, was done: the manufacturer's rofecoxib meta-analysis (@sec-intro-vioxx) belongs at the bottom, whereas a careful review of well-conducted observational studies may sit near the top.
+
+::: {#fig-pyramids layout-ncol="2"}
+![By design: the traditional hierarchy.](images/ch01/gen_ch5_pyramid_trad.png){#fig-pyramid-design fig-alt="Traditional evidence pyramid with seven layers, from bottom to top: expert opinion, case reports and case series, case-control studies, cohort studies, non-randomised controlled trials, randomised controlled trials, and systematic reviews and meta-analyses."}
+
+![By conduct: an alternative view.](images/ch01/gen_ch5_pyramid_alt.png){#fig-pyramid-conduct fig-alt="Alternative pyramid with two layers: a small top labelled thoughtful, well-conducted studies of any design, and a large base labelled the other garbage."}
+
+Where does a systematic review sit?
+:::
+
+::: {.callout-tip}
+## Key point
+Quality comes from design, execution **and** transparency, not from design alone.
+:::
+
+## What is a systematic review? {#sec-intro-sr}
+
+A systematic review is a structured, transparent and reproducible process for finding and synthesising the evidence on a question. Its core features are:
+
+- clearly stated objectives;
+- eligibility criteria defined in advance;
+- a systematic, reproducible search;
+- an assessment of the risk of bias of each included study;
+- a quantitative synthesis (meta-analysis) where appropriate;
+- transparent reporting, following PRISMA 2020 [@page2021prisma].
+
+It is **not** a narrative review in which the authors summarise the papers they found interesting, nor a review without a protocol, nor a collection of only the positive or confirmatory studies, and it is not a substitute for clinical judgement. @tbl-narrative summarises the differences.
+
+| Feature | Narrative review | Systematic review |
+|---|---|---|
+| Question | Often broad | Focused (PICO, estimand) |
+| Search | Unsystematic | Explicit and reproducible |
+| Selection of studies | At the authors' discretion | Pre-specified criteria |
+| Appraisal of studies | Rarely formal | Standard risk-of-bias tools |
+| Synthesis | Qualitative | Quantitative where appropriate |
+| Reporting guideline | None | PRISMA 2020 |
+| Reproducibility | Low | High |
+
+: Narrative and systematic reviews compared. {#tbl-narrative .striped}
+
+The label "systematic review" is increasingly attached to work that does not deserve it. Learning to tell the difference is one of the main aims of this book.
+
+### The steps of a systematic review {#sec-intro-steps}
+
+@muka2020steps describe 24 steps, which we group into six phases (@fig-steps). Before step 1, check that the question has not already been answered by searching PROSPERO and the main databases for existing reviews.
+
+```{r}
+#| label: fig-steps
+#| fig-cap: "The 24 steps of a systematic review and meta-analysis, grouped into six phases. Adapted from the 24-step guide of @muka2020steps."
+#| fig-alt: "Six columns of numbered boxes: Plan (steps 1-6), Search (7-9), Select (10-15), Extract and appraise (16-17), Analyse (18-22) and Report (23-24)."
+#| fig-width: 12
+#| fig-height: 6.2
+#| out-width: "100%"
+#| code-fold: true
+#| code-summary: "Show the code"
+steps <- tibble::tibble(
+  step = 1:24,
+  text = c("Define the research question", "Establish the team",
+           "Define the search strategy", "Define the selection criteria",
+           "Design the data collection form", "Write the protocol and register the review",
+           "Run the search in multiple databases", "Collect all references in a single file",
+           "Remove duplicates", "Two reviewers screen titles and abstracts",
+           "Compare decisions and select for retrieval", "Retrieve full texts and apply the criteria",
+           "Contact experts", "Search for additional references",
+           "Final selection and flow diagram", "Extract data in pairs",
+           "Assess quality and risk of bias", "Prepare the database for analysis",
+           "Descriptive synthesis", "Meta-analyse or not?",
+           "Explore heterogeneity", "Check for reporting bias",
+           "Rate the certainty of the evidence", "Update, report and submit"),
+  phase = rep(c("Plan", "Search", "Select", "Extract & appraise", "Analyse", "Report"),
+              times = c(6, 3, 6, 2, 5, 2))) |>
+  mutate(phase = factor(phase, levels = unique(phase)),
+         col = as.integer(phase)) |>
+  group_by(phase) |> mutate(row = row_number()) |> ungroup()
+
+phase_cols <- c("#041E42", "#2E6DA4", "#3B8C88", "#8C6D1F", "#C8102E", "#6B4C9A")
+ggplot(steps) +
+  # phase headers
+  geom_label(data = distinct(steps, phase, col),
+             aes(x = col, y = 0, label = phase, fill = phase),
+             colour = "white", fontface = "bold", size = 4, label.size = 0,
+             label.padding = unit(0.35, "lines")) +
+  # step boxes
+  geom_tile(aes(x = col, y = row, colour = phase), fill = "white",
+            width = 0.92, height = 0.82, linewidth = 0.6) +
+  geom_point(aes(x = col - 0.36, y = row, colour = phase), size = 7.5) +
+  geom_text(aes(x = col - 0.36, y = row, label = step), colour = "white",
+            fontface = "bold", size = 3.4) +
+  geom_text(aes(x = col - 0.27, y = row, label = stringr::str_wrap(text, 20)),
+            hjust = 0, size = 3, lineheight = 0.9) +
+  scale_y_reverse() +
+  scale_fill_manual(values = phase_cols, guide = "none") +
+  scale_colour_manual(values = phase_cols, guide = "none") +
+  coord_cartesian(xlim = c(0.52, 6.48), clip = "off") +
+  labs(subtitle = "Before step 1: has the question already been answered? Search PROSPERO and the main databases for existing reviews.") +
+  theme_void() +
+  theme(plot.subtitle = element_text(size = 11, colour = "grey30", margin = margin(b = 8)),
+        plot.margin = margin(5, 10, 5, 10), plot.title.position = "plot")
+```
+
+1. **Plan (steps 1–6).** Define the question; assemble a team with content, methodological and statistical expertise; define the search strategy, the selection criteria and the data collection form; then write the protocol and register it prospectively, for example in [PROSPERO](https://www.crd.york.ac.uk/prospero/).
+2. **Search (steps 7–9).** Run the search in several databases, collect all the records in one file, and remove duplicates (@sec-search).
+3. **Select (steps 10–15).** Two reviewers screen titles and abstracts independently and compare their decisions; full texts are retrieved and the criteria applied; experts are contacted and reference lists searched for further studies; and the final list is recorded in a flow diagram.
+4. **Extract and appraise (steps 16–17).** Extract data in pairs on the piloted form, and assess each study's risk of bias.
+5. **Analyse (steps 18–22).** Prepare the data, describe the studies, decide whether a meta-analysis is appropriate, explore heterogeneity, and look for reporting bias.
+6. **Report (steps 23–24).** Rate the certainty of the evidence, update the search if needed, and write the review following the [PRISMA 2020 reporting guideline](https://www.prisma-statement.org/prisma-2020).
+
+## From question to estimand {#sec-intro-estimand}
+
+A systematic review starts with a question, usually framed with **PICO**: the population, intervention (or exposure), comparator and outcome. PICO is a good way to *ask* a question but often leaves room for different answers. Two analysts given the same PICO may compute different quantities.
+
+The **estimands** framework, introduced for clinical trials by the [ICH E9(R1) addendum](https://database.ich.org/sites/default/files/E9-R1_Step4_Guideline_2019_1203.pdf), closes that gap [@kahan2024estimands]. Three terms are worth keeping distinct:
+
+- the **estimand** is the precise quantity the study aims to estimate;
+- the **estimator** is the statistical method used to estimate it;
+- the **estimate** is the number the estimator produces.
+
+@fig-workflow shows how they fit together: the estimand, together with a generative model of how the data arise (for example a causal diagram, or DAG, and the functional relationships between its variables), determines the statistical model, which is applied to the data to produce the estimate.
+
+![From estimand to estimate.](images/ch01/L1_workflow.png){#fig-workflow width="55%" fig-alt="Diagram: generative model and estimand feed a statistical model, which with the data produces an estimate."}
+
+@tbl-pico-estimand contrasts the two.
+
+| Aspect | PICO (the research question) | Estimand (the numerical target) |
+|---|---|---|
+| Population | Broad description of who | Operational cohort: when, where and how identified; inclusion and exclusion |
+| Intervention and comparator | Names the arms | The contrast, and how intercurrent events are handled |
+| Outcome | Names the end point | Definition and timing of the end point |
+| Measure | Often omitted | Specified: risk difference, risk ratio, odds ratio, hazard ratio |
+| Multiplicity | Not addressed | Primary and secondary estimands declared |
+| Reproducibility | Moderate | High: two analysts compute the same quantity |
+
+: PICO and estimand compared [@kahan2024estimands]. {#tbl-pico-estimand .striped}
+
+A convenient way to move from PICO to an estimand is to add **T-I-M-E**:
+
+- **T, time window.** When is the outcome assessed? Thirty-day and five-year mortality are different estimands for the same intervention.
+- **I, intercurrent events.** How are events after randomisation or exposure handled, such as stopping treatment, rescue medication, or death before the outcome of interest?
+- **M, measure.** Which effect measure summarises the contrast? Risk differences, risk ratios, odds ratios and hazard ratios are not interchangeable, and the choice has consequences for interpretation and policy (@sec-effects).
+- **E, eligible population.** The operational definition of who is included: data source, sampling frame, calendar time, exclusions. It determines to whom the results apply.
+
+::: {.callout-tip}
+## Key point
+PICO defines an **askable** question ; an estimand makes it **answerable**.
+:::
+
+## Why this book is quantitative {#sec-intro-quant}
+
+Modern knowledge synthesis is not a cookbook receipe of organised reading. It is statistical inference under uncertainty. Over the course of the book you will fit fixed-effect and random-effects models, quantify heterogeneity, draw forest and funnel plots, carry out sensitivity and influence analyses, test and adjust for publication bias, and work with network and individual participant data meta-analyses to understand, test and extend this organized reading.
+
+### Frequentist and Bayesian inference {#sec-intro-bayes}
+
+Most published meta-analyses are frequentist. This book also uses Bayesian methods, because they directly answer the questions decision-makers actually ask. In many, but not all, cases the two approaches lead to similar results, but any inferential discrepancies will never be discovered unless they are sought.
+
+Before reading on, consider a small thought experiment.
+
+::: {.callout-note}
+## Are you a frequentist or a Bayesian?
+1. Jim claims he can predict coin flips. You flip a fair coin 10 times and he predicts all 10 correctly.
+2. Rebecca claims she can tell natural from artificial sweeteners. You give her 10 samples and she identifies all 10 correctly.
+
+Which statement do you agree with more? (A) Jim's claim is just as strong as Rebecca's. (B) Rebecca's claim is stronger than Jim's.
+
+The data are identical: 10 successes in 10 trials, *P* = 0.001 in each case. If you chose B, you used what you already knew about the plausibility of each claim. That is Bayesian reasoning.
+:::
+
+@tbl-freq-bayes summarises the two approaches; Chapters 12 and 13 develop them in detail.
+
+| | Frequentist | Bayesian |
+|---|---|---|
+| Parameters | Fixed, unknown constants | Uncertain quantities with probability distributions |
+| Inference | *P* values and confidence intervals | Prior + data (likelihood) → posterior distribution |
+| Meaning of a 95% interval | The procedure captures the true value in 95% of repeated studies; it is not a probability statement about this interval | Given the data and the prior, the true value lies in this interval with probability 0.95 |
+| *P* value | The probability of data at least this extreme if the null hypothesis were true | Not used; probabilities are stated directly, e.g. P(risk reduction > 10%) |
+| Heterogeneity | Usually a point estimate of τ² | A distribution, with its uncertainty carried into all results |
+| Previous evidence | Not formally used | Incorporated explicitly, and open to debate, through the prior |
+
+: Frequentist and Bayesian inference compared. {#tbl-freq-bayes .striped}
+
+A classical meta-analysis asks: *what is the best estimate of the pooled effect, and how precise is it?* A Bayesian meta-analysis asks: *given what was known before these studies and what they show, what should we now believe about the true effect, and with what probability?* The answer is a full probability distribution, from which statements such as "the probability that the treatment reduces mortality by more than 10% is 0.82" follow directly. Bayesian methods also shrink unstable estimates from small studies, propagate the uncertainty in heterogeneity, and fit naturally into decision analysis.
+
+### Heterogeneity: the central challenge {#sec-intro-het}
+
+Heterogeneity, variation in the true effects across studies, is a theme throughout the book. It comes in three related but distinct forms:
+
+- **clinical**: differences in populations, interventions, comparators, outcomes and timing;
+- **methodological**: differences in design and risk of bias;
+- **statistical**: more variation in results than chance alone would produce, measured by Cochran's *Q*, *I*² and τ².
+
+A pooled estimate is meaningful only if the true effects are similar enough to be summarised by one number. A high *I*² does not automatically forbid pooling, and a low one does not license it. Random-effects models acknowledge heterogeneity but do not explain it; judicious subgroup analyses and meta-regression can help explain it, but only if they are not used as a post-hoc data dredging exercise for significant results.
+
+::: {.callout-tip}
+## Key point
+Investigating the sources of heterogeneity is a blend of context  and statistical expertise. 
+:::
+
+### Bias: a thread through every chapter {#sec-intro-bias}
+
+Bias can enter at two levels. Within the **primary studies** there may be selection, performance, detection, attrition and reporting biases (@sec-bias-sources), assessed with RoB 2 for randomised trials (@sec-bias-rob2) and ROBINS-I for non-randomised studies (@sec-bias-robins); in observational studies, confounding is often the dominant concern (@sec-appraise-obs and @sec-obs). In the **review process** there may be publication bias (@sec-pubbias), language bias (@sec-search-filters), outcome-reporting bias (@sec-data-switching), and time-lag, availability and citation biases (@sec-bias-nonreporting); a comprehensive search, including trial registers, is the first defence against them (@sec-search-registers).
+
+## Common pitfalls {#sec-intro-pitfalls}
+
+Many published systematic reviews share the same weaknesses.
+
+::: {.callout-important}
+## Design pitfalls
+- No protocol, or one written after the analysis.
+- A question so broad that the pooled estimate means nothing.
+- An inadequate search (too few databases, no trial registers or grey literature).
+- A single reviewer screening and extracting data.
+- No prospective registration, which leaves room for researcher degrees of freedom: choosing analyses, outcomes or subgroups after seeing the data [@simmons2011], *P*-hacking, and HARKing (hypothesising after the results are known).
+:::
+
+::: {.callout-important}
+## Analysis pitfalls
+- Pooling despite major clinical heterogeneity.
+- Ignoring unpublished and negative studies.
+- Switching outcomes after the protocol.
+- Flawed statistical reasoning, for example treating "not significant" as "no effect".
+- Relying on *I*² as the only measure of heterogeneity.
+- Treating compliance with GRADE or PRISMA as a substitute for scientific judgement.
+:::
+
+Perhaps the most consequential pitfall is also the least visible: an inadequate search for bias in the raw materials of the review, the individual studies. Subtle biases are often undetectable with a simple checklist of "traffic lights". Immortal time bias, for example, can make a drug that does nothing appear to reduce mortality substantially, and helps explain a published observational study reporting a 91% reduction in deaths (@sec-data-glp1-bc), and randomised trials rated at low risk of bias by every published meta-analysis can still carry a bias that changes the conclusion (@sec-bias-bayes-avr). Finding such problems requires well-informed, well-versed critical assessors: methodologists, who know how designs and analyses fail, and clinicians, who know what is plausible and how patients are actually treated and followed. Ideally the review team includes both.
+
+Reporting guidelines and risk-of-bias tools are necessary but not sufficient. A beautifully PRISMA-compliant review of biased trials is still a biased review.
+
+### Tools for evaluating a systematic review {#sec-intro-tools}
+
+The [EQUATOR Network](https://www.equator-network.org) collects reporting guidelines, including:
+
+- [PRISMA 2020](https://www.prisma-statement.org/) for systematic reviews and meta-analyses [@page2021prisma];
+- [MOOSE](https://www.equator-network.org/reporting-guidelines/meta-analysis-of-observational-studies-in-epidemiology-a-proposal-for-reporting-meta-analysis-of-observational-studies-in-epidemiology-moose-group/) for meta-analyses of observational studies;
+- [TRIPOD-SRMA](https://www.equator-network.org/reporting-guidelines/tripod-srma/) for reviews of prediction models;
+- the [Bayesian Analysis Reporting Guidelines](https://www.equator-network.org/reporting-guidelines/bayesian-analysis-reporting-guidelines/) [@kruschke2021barg].
+
+Risk-of-bias tools include [RoB 2](https://methods.cochrane.org/bias/resources/rob-2-revised-cochrane-risk-bias-tool-randomized-trials) for randomised trials and [ROBINS-I](https://methods.cochrane.org/bias/risk-bias-non-randomized-studies-interventions) for non-randomised studies of interventions.
+
+::: {.callout-warning}
+## Checklists are a starting point
+Over-reliance on checklists risks confusing **complete reporting** with **methodological rigour**. A checklist alone cannot tell you whether a particular study's design, execution or context makes its result untrustworthy.
+:::
+
+### Why it matters {#sec-intro-influence}
+
+Systematic reviews are the basis of clinical practice guidelines ([NICE](https://www.nice.org.uk/guidance), [WHO](https://www.who.int/publications/who-guidelines), [ACC/AHA](https://www.acc.org/guidelines)), health technology assessments, coverage and policy decisions, economic evaluations, and the design of new trials. The [Cochrane Library](https://www.cochranelibrary.com) alone contains more than 8000 reviews. When a review is wrong, through bias, selective inclusion or poor methods, the harm scales with its influence.
+
+What distinguishes an excellent review? Technical quality (a registered protocol, a comprehensive search, independent duplicate screening, rigorous risk-of-bias assessment, an appropriate model, sensitivity analyses, complete reporting) is essential. But it must be combined with scientific judgement: an estimand specified before data extraction, clinical heterogeneity taken seriously, publication bias actively investigated, conclusions calibrated to the certainty of the evidence, and limitations stated honestly.
+
+::: {.callout-tip}
+## Key point
+Technical quality without scientific judgement produces precise nonsense.
+:::
+
+## Why R? {#sec-intro-r}
+
+Every analysis in this book is scripted. Code makes analyses **reproducible**, because anyone can rerun them; makes assumptions **explicit**, because the model is written down; makes uncertainty **visible**, through intervals and posterior distributions; and makes errors **detectable**, unlike the spreadsheet in @sec-intro-excel.
+
+![If statistics programs were cars.](images/ch01/L1_R.jpg){#fig-r width="70%" fig-alt="Cartoon comparing statistics software to cars: Excel breaks down, SPSS is a clown car, SAS a vintage car, Stata a minivan and R a heavily armed convoy."}
+
+R is free, open source, and has the most complete set of packages for meta-analysis (see the Preface). Documents written in Quarto combine text, code and results, so that the report and the analysis cannot drift apart. This book is itself written that way.
+
+## Key points {.unnumbered}
+
+1. One study is a start, not the answer. Synthesis is how science corrects itself, provided it includes all the evidence.
+2. Quality comes from design, execution and transparency, not from design alone.
+3. PICO makes questions askable; estimands make them answerable.
+4. Heterogeneity is the central challenge of meta-analysis.
+5. Checklists are necessary but not sufficient; judgement is irreplaceable.
+6. Bayesian methods give the probability statements decision-makers want.
+7. Code makes science reproducible and errors visible.
+
+## Exercises {.unnumbered}
+
+1. Find a recently published systematic review in your field. Using @tbl-narrative, decide whether it is genuinely systematic. Was its protocol registered before the search?
+2. Write the review's question as a PICO, then as an estimand using T-I-M-E. Which elements did the authors leave unstated?
+3. In the rofecoxib story, list every point at which a reader of the 2001 pooled analysis could have recognised that its reassuring conclusion was fragile.
+4. Install R, RStudio and Quarto, and the packages listed in the Preface. Check that `library(rentrez)` and `library(xml2)` load without errors; both are used in @sec-search.
+
+## Further reading {.unnumbered}
+
+- The *Cochrane Handbook for Systematic Reviews of Interventions* [@cochrane_handbook], especially Chapter 1.
+- @page2021prisma for PRISMA 2020.
+- @kahan2024estimands for an accessible introduction to estimands.
+- The [GRADE Working Group](https://www.gradeworkinggroup.org/) website.
