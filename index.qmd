@@ -102,6 +102,12 @@ install.packages(c("dplyr", "tidyr", "ggplot2", "knitr", "kableExtra",
 
 I have had the opportunity to learn from many esteemed colleagues as well as students and at the risk of offending anyone by leaving them out, I will simply say a **big thank you to all**. Importantly this work would not have been possible without the supportive and harmonious environment I share with Lynda.
 
+## How to cite this book {.unnumbered}
+
+::: {.callout-note appearance="simple"}
+Brophy JM. *Knowledge Synthesis in Health Research: Systematic reviews and meta-analysis with R and Bayesian reasoning*. Version 2026.1. Montreal: McGill University; 2026. Available from <https://brophyj.com/knowledge-synthesis/>. Source code: <https://github.com/brophyj/knowledge-synthesis>.
+:::
+
 ## Licence {.unnumbered}
 
 [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/) for the text, with code under the MIT licence.

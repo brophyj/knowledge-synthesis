@@ -2,6 +2,13 @@
 
 A Quarto book built from the EPIB 629 lectures, one chapter per lecture.
 
+
+**Read online:** <https://brophyj.com/knowledge-synthesis/>
+
+**Cite:** see [`CITATION.cff`](CITATION.cff), or the "How to cite this book" section of the preface.
+
+**Licence:** text CC BY-NC-ND 4.0; code MIT (see [`LICENSE.md`](LICENSE.md)).
+
 ## Building the book
 
 Open `ebook/` in RStudio (or a terminal) and run:
