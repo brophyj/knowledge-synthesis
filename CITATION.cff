@@ -1,6 +1,5 @@
 cff-version: 1.2.0
 message: "If you use this book, please cite it as below."
-type: book
 title: "Knowledge Synthesis in Health Research: Systematic reviews and meta-analysis with R and Bayesian reasoning"
 authors:
   - family-names: Brophy
@@ -8,6 +7,7 @@ authors:
     orcid: "https://orcid.org/0000-0001-8049-6875"
     affiliation: "McGill University, Departments of Medicine and of Epidemiology, Biostatistics and Occupational Health"
 version: "2026.1"
+doi: "10.5281/zenodo.24847996"
 date-released: "2026-12-04"
 url: "https://brophyj.com/knowledge-synthesis/"
 repository-code: "https://github.com/brophyj/knowledge-synthesis"
@@ -19,3 +19,15 @@ keywords:
   - evidence synthesis
   - R
   - Quarto
+preferred-citation:
+  type: book
+  title: "Knowledge Synthesis in Health Research: Systematic reviews and meta-analysis with R and Bayesian reasoning"
+  authors:
+    - family-names: Brophy
+      given-names: James M.
+      orcid: "https://orcid.org/0000-0001-8049-6875"
+  year: 2026
+  doi: "10.5281/zenodo.24847996"
+  publisher:
+    name: "McGill University"
+  url: "https://brophyj.com/knowledge-synthesis/"

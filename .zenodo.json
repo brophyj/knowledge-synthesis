@@ -1,0 +1,23 @@
+{
+  "title": "Knowledge Synthesis in Health Research: Systematic reviews and meta-analysis with R and Bayesian reasoning",
+  "upload_type": "publication",
+  "publication_type": "book",
+  "description": "<p>An open, online textbook on systematic reviews and meta-analysis for clinicians, epidemiologists and graduate students, built from the EPIB 629 course at McGill University. It emphasises reproducible analysis in R, Bayesian reasoning and the critical appraisal of bias, with all code shown and explained. Read online at <a href=\"https://brophyj.com/knowledge-synthesis/\">brophyj.com/knowledge-synthesis</a>. Text CC BY-NC-ND 4.0; code MIT.</p>",
+  "creators": [
+    {
+      "name": "Brophy, James M.",
+      "orcid": "0000-0001-8049-6875",
+      "affiliation": "McGill University"
+    }
+  ],
+  "license": "cc-by-nc-nd-4.0",
+  "keywords": [
+    "systematic reviews",
+    "meta-analysis",
+    "Bayesian inference",
+    "evidence synthesis",
+    "R",
+    "Quarto"
+  ],
+  "version": "2026.1"
+}

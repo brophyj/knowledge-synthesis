@@ -1,5 +1,7 @@
 # Knowledge Synthesis in Health Research (ebook)
 
+[![DOI](https://zenodo.org/badge/github/1484035309.svg)](https://doi.org/10.5281/zenodo.24847996)
+
 A Quarto book built from the EPIB 629 lectures, one chapter per lecture.
 
 
